@@ -1,12 +1,22 @@
 import pandas as pd
 from fastapi import APIRouter, File, Request, UploadFile
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel
 
 from app.services.csv_parser import parse_csv
+from app.services.db import get_analysis_history, get_latest_analysis, is_supabase_configured, save_analysis
 from app.services.insights import calculate_insights
 from app.utils.sample_data import get_sample_data
 
 router = APIRouter(tags=["analyze"])
+
+
+class AnalysisSaveRequest(BaseModel):
+    user_id: str = "demo-user"
+    file_name: str
+    kpis: dict
+    channel_breakdown: list[dict]
+    insights: object
 
 
 def _error(message: str, status_code: int = 400) -> JSONResponse:
@@ -49,6 +59,43 @@ async def analyze_data(request: Request, file: UploadFile | None = File(None)):
         return _error(str(exc))
     except Exception as exc:
         return _error(f"Failed to analyze data: {str(exc)}")
+
+
+@router.post("/analysis/save")
+def save_analysis_data(body: AnalysisSaveRequest):
+    result = save_analysis(
+        user_id=body.user_id,
+        file_name=body.file_name,
+        kpis=body.kpis,
+        channel_breakdown=body.channel_breakdown,
+        insights=body.insights,
+    )
+    return {
+        "success": result.get("ok", False),
+        "saved": result.get("ok", False),
+        "configured": is_supabase_configured(),
+        **({"error": result["error"]} if result.get("error") else {}),
+    }
+
+
+@router.get("/analysis/latest")
+def latest_analysis(user_id: str = "demo-user"):
+    analysis = get_latest_analysis(user_id=user_id)
+    return {
+        "success": True,
+        "configured": is_supabase_configured(),
+        "analysis": analysis,
+    }
+
+
+@router.get("/analysis/history")
+def analysis_history(user_id: str = "demo-user"):
+    history = get_analysis_history(user_id=user_id)
+    return {
+        "success": True,
+        "configured": is_supabase_configured(),
+        "history": history,
+    }
 
 
 @router.get("/analyze/sample")

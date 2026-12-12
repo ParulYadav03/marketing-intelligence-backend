@@ -4,9 +4,9 @@ from dotenv import load_dotenv
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.routes import analyze, recommendations, upload
-
 load_dotenv()
+
+from app.routes import analyze, recommendations, upload
 
 app = FastAPI(title="Marketing Intelligence Backend")
 

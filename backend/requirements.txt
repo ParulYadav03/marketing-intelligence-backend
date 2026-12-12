@@ -7,3 +7,4 @@ pytest
 httpx
 google-generativeai
 supabase==2.7.0
+psycopg2-binary

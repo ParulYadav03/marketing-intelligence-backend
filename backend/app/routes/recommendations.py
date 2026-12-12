@@ -3,7 +3,12 @@ from fastapi import APIRouter, File, Request, UploadFile
 from fastapi.responses import JSONResponse
 
 from app.services.csv_parser import parse_csv
-from app.services.db import delete_applied, get_applied, save_applied
+from app.services.db import (
+    delete_applied,
+    get_applied_with_status,
+    is_supabase_configured,
+    save_applied,
+)
 from app.services.insights import calculate_insights
 from app.services.recommender import generate_recommendations
 from app.utils.sample_data import get_sample_data
@@ -134,13 +139,14 @@ async def apply_recommendation(request: Request):
 
         result = save_applied(data)
         if result.get("ok"):
-            return {"success": True, "saved": True}
+            return {"success": True, "saved": True, "configured": True}
 
-        # Supabase not configured or insert failed -> fallback (no crash)
-        if result.get("saved_to") == "memory":
-            return {"success": True, "saved_to": "memory"}
-
-        return {"success": True, "saved": False, "error": result.get("error")}
+        return {
+            "success": False,
+            "saved": False,
+            "configured": is_supabase_configured(),
+            **({"error": result["error"]} if result.get("error") else {}),
+        }
     except Exception as exc:
         return _error(f"Failed to apply recommendation: {str(exc)}")
 
@@ -148,8 +154,12 @@ async def apply_recommendation(request: Request):
 @router.get("/recommendations/applied")
 def list_applied_recommendations(user_id: str = "demo-user"):
     try:
-        applied = get_applied(user_id=user_id)
-        return {"success": True, "applied": applied}
+        applied, configured = get_applied_with_status(user_id=user_id)
+        return {
+            "success": True,
+            "configured": configured,
+            "applied": applied,
+        }
     except Exception as exc:
         return _error(f"Failed to fetch applied recommendations: {str(exc)}")
 
@@ -162,7 +172,12 @@ def remove_applied_recommendation(recommendation_id: str, user_id: str = "demo-u
             return {"success": True, "deleted": True}
         # If DB not configured, still respond gracefully
         if result.get("saved_to") == "memory":
-            return {"success": True, "deleted": False, "saved_to": "memory"}
+            return {
+                "success": True,
+                "deleted": False,
+                "configured": is_supabase_configured(),
+                "saved_to": "memory",
+            }
         return _error(result.get("error", "Failed to delete recommendation"))
     except Exception as exc:
         return _error(f"Failed to delete recommendation: {str(exc)}")
