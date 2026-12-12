@@ -1,4 +1,10 @@
-﻿from typing import Any
+﻿import os
+from typing import Any
+
+try:
+    import google.generativeai as genai
+except Exception:  # pragma: no cover - optional dependency/runtime
+    genai = None
 
 
 PRIORITY_ORDER = {"High": 0, "Medium": 1, "Low": 2}
@@ -85,6 +91,32 @@ def _extract_kpis(insights: Any) -> dict[str, Any]:
     if "roi" in insights or "total_spend" in insights or "ctr" in insights:
         return insights
     return {}
+
+
+def _get_gemini_model():
+    api_key = os.getenv("GEMINI_API_KEY")
+    if not api_key or genai is None:
+        return None
+    try:
+        genai.configure(api_key=api_key)
+        return genai.GenerativeModel("gemini-1.5-flash")
+    except Exception:
+        return None
+
+
+def _gemini_reason(model: Any, *, channel: str, roi: float, action: str, fallback: str) -> str:
+    if model is None:
+        return fallback
+    try:
+        prompt = (
+            f"Write 1 line human-readable reason why {channel} with ROI {roi}% should {action}. "
+            "Keep it short, business tone."
+        )
+        response = model.generate_content(prompt)
+        text = (getattr(response, "text", None) or "").strip()
+        return text or fallback
+    except Exception:
+        return fallback
 
 
 def generate_recommendations(insights: dict) -> list[dict[str, Any]]:
@@ -338,6 +370,22 @@ def generate_recommendations(insights: dict) -> list[dict[str, Any]]:
                 roi=0.0,
             )
         )
+
+    # Optional Gemini enrichment (fallback to rule-based reason on any failure)
+    model = _get_gemini_model()
+    if model is not None:
+        for rec in recommendations:
+            fallback_reason = rec.get("reason", "")
+            ai_reason = _gemini_reason(
+                model,
+                channel=str(rec.get("channel", "Unknown")),
+                roi=_to_float(rec.get("_roi"), 0.0),
+                action=str(rec.get("action", "")),
+                fallback=fallback_reason,
+            )
+            if ai_reason:
+                rec["reason"] = ai_reason
+                rec["description"] = ai_reason
 
     # Sort: High priority first, then by ROI difference (more extreme first)
     def sort_key(r: dict[str, Any]):
