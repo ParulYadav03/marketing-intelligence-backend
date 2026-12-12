@@ -22,7 +22,7 @@ app.add_middleware(
 
 app.include_router(upload.router, prefix="/api")
 app.include_router(analyze.router, prefix="/api")
-app.include_router(recommendations.router)
+app.include_router(recommendations.router, prefix="/api")
 
 
 @app.get("/health")
