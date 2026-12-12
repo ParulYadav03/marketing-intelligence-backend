@@ -2,6 +2,7 @@ import os
 import sys
 from pathlib import Path
 from urllib.error import HTTPError, URLError
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from urllib.request import Request, urlopen
 
 from dotenv import load_dotenv
@@ -18,6 +19,21 @@ def _load_environment() -> None:
         if env_path.is_file():
             load_dotenv(env_path)
             break
+
+
+def _normalize_database_url(value: str) -> str:
+    value = value.strip()
+    for prefix in ("DATABASE_URL=", "SUPABASE_DB_URL="):
+        while value.startswith(prefix):
+            value = value[len(prefix) :].strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
+        value = value[1:-1]
+
+    if value.startswith(("postgres://", "postgresql://")):
+        parts = urlsplit(value)
+        query = [(key, item) for key, item in parse_qsl(parts.query) if key.lower() != "pgbouncer"]
+        value = urlunsplit(parts._replace(query=urlencode(query)))
+    return value
 
 
 def _run_postgres_setup(database_url: str) -> None:
@@ -56,7 +72,9 @@ def _check_postgrest_table(url: str, key: str, table: str) -> bool | None:
 
 def main() -> int:
     _load_environment()
-    database_url = os.getenv("SUPABASE_DB_URL") or os.getenv("DATABASE_URL")
+    database_url = _normalize_database_url(
+        os.getenv("SUPABASE_DB_URL") or os.getenv("DATABASE_URL") or ""
+    )
     if database_url:
         if not SCHEMA_PATH.is_file():
             print(f"Schema file not found: {SCHEMA_PATH}", file=sys.stderr)
