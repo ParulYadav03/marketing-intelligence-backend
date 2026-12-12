@@ -3,6 +3,7 @@ from fastapi import APIRouter, File, Request, UploadFile
 from fastapi.responses import JSONResponse
 
 from app.services.csv_parser import parse_csv
+from app.services.db import delete_applied, get_applied, save_applied
 from app.services.insights import calculate_insights
 from app.services.recommender import generate_recommendations
 from app.utils.sample_data import get_sample_data
@@ -111,3 +112,57 @@ def recommendations_sample():
         return _error(str(exc))
     except Exception as exc:
         return _error(f"Failed to generate recommendations: {str(exc)}")
+
+@router.post("/recommendations/apply")
+async def apply_recommendation(request: Request):
+    try:
+        body = await request.json()
+        if not isinstance(body, dict):
+            return _error("Invalid JSON body")
+
+        data = {
+            "recommendation_id": body.get("recommendation_id"),
+            "title": body.get("title"),
+            "channel": body.get("channel"),
+            "action": body.get("action"),
+            "priority": body.get("priority"),
+            "user_id": body.get("user_id", "demo-user"),
+        }
+
+        if not data["recommendation_id"]:
+            return _error("recommendation_id is required")
+
+        result = save_applied(data)
+        if result.get("ok"):
+            return {"success": True, "saved": True}
+
+        # Supabase not configured or insert failed -> fallback (no crash)
+        if result.get("saved_to") == "memory":
+            return {"success": True, "saved_to": "memory"}
+
+        return {"success": True, "saved": False, "error": result.get("error")}
+    except Exception as exc:
+        return _error(f"Failed to apply recommendation: {str(exc)}")
+
+
+@router.get("/recommendations/applied")
+def list_applied_recommendations(user_id: str = "demo-user"):
+    try:
+        applied = get_applied(user_id=user_id)
+        return {"success": True, "applied": applied}
+    except Exception as exc:
+        return _error(f"Failed to fetch applied recommendations: {str(exc)}")
+
+
+@router.delete("/recommendations/applied/{recommendation_id}")
+def remove_applied_recommendation(recommendation_id: str, user_id: str = "demo-user"):
+    try:
+        result = delete_applied(recommendation_id, user_id=user_id)
+        if result.get("ok"):
+            return {"success": True, "deleted": True}
+        # If DB not configured, still respond gracefully
+        if result.get("saved_to") == "memory":
+            return {"success": True, "deleted": False, "saved_to": "memory"}
+        return _error(result.get("error", "Failed to delete recommendation"))
+    except Exception as exc:
+        return _error(f"Failed to delete recommendation: {str(exc)}")

@@ -6,3 +6,4 @@ python-dotenv
 pytest
 httpx
 google-generativeai
+supabase==2.7.0
