@@ -10,11 +10,23 @@ load_dotenv()
 
 app = FastAPI(title="Marketing Intelligence Backend")
 
-frontend_url = os.getenv("FRONTEND_URL", "http://localhost:5173")
+allow_origins = [
+    "http://localhost:5173",
+    "http://localhost:5174",
+    "http://127.0.0.1:5173",
+    "http://127.0.0.1:5174",
+    "https://marketing-intelligence-frontend-mu.vercel.app",
+    "https://marketing-intelligence-frontend.vercel.app",
+]
 
+frontend_url = os.getenv("FRONTEND_URL")
+if frontend_url and frontend_url not in allow_origins:
+    allow_origins.append(frontend_url)
+
+# CORS middleware must be added before routes.
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[frontend_url],
+    allow_origins=allow_origins,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
