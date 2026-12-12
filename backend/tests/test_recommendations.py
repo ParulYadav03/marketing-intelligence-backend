@@ -1,4 +1,4 @@
-from fastapi.testclient import TestClient
+﻿from fastapi.testclient import TestClient
 
 from app.main import app
 
@@ -73,7 +73,9 @@ def test_recommendations_sample_returns_200():
     assert body["count"] > 0
     assert "summary" in body
     assert "high_count" in body["summary"]
-    assert body["summary"]["estimated_impact"] == "+28% Revenue"
+    high_count = body["summary"]["high_count"]
+    expected_impact = f"+{high_count * 15}% Revenue" if high_count > 0 else "+10% Revenue"
+    assert body["summary"]["estimated_impact"] == expected_impact
 
 
 def test_recommendations_sorted_high_first():
@@ -83,3 +85,26 @@ def test_recommendations_sorted_high_first():
     rank = {"High": 0, "Medium": 1, "Low": 2}
     ranks = [rank[r["priority"]] for r in recs]
     assert ranks == sorted(ranks)
+
+
+def test_recommendations_per_channel_high_roi_case():
+    # Spec case: Email ROI 642%, Google ROI 308% => at least 2 recs, both High
+    payload = {
+        "insights": {
+            "channel_breakdown": [
+                {"channel": "Email", "spend": 907, "revenue": 6740, "roi": 642, "clicks": 4993, "conversions": 341},
+                {"channel": "Google", "spend": 2672, "revenue": 10910, "roi": 308, "clicks": 1736, "conversions": 163},
+            ]
+        }
+    }
+    response = client.post("/api/recommendations", json=payload)
+    assert response.status_code == 200
+    body = response.json()
+    recs = body["recommendations"]
+    assert len(recs) >= 2
+    assert all(r["priority"] == "High" for r in recs)
+    channels = {r["channel"] for r in recs}
+    assert "Email" in channels
+    assert "Google" in channels
+    assert body["summary"]["high_count"] == len(recs)
+    assert body["summary"]["estimated_impact"] == f"+{len(recs) * 15}% Revenue"

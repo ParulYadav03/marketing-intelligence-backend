@@ -1,4 +1,4 @@
-import pandas as pd
+﻿import pandas as pd
 from fastapi import APIRouter, File, Request, UploadFile
 from fastapi.responses import JSONResponse
 
@@ -16,15 +16,38 @@ def _error(message: str, status_code: int = 400) -> JSONResponse:
 
 def _build_response(recommendations: list[dict]) -> dict:
     high_count = sum(1 for r in recommendations if r.get("priority") == "High")
+    estimated_impact = f"+{high_count * 15}% Revenue" if high_count > 0 else "+10% Revenue"
     return {
         "success": True,
         "count": len(recommendations),
         "recommendations": recommendations,
         "summary": {
             "high_count": high_count,
-            "estimated_impact": "+28% Revenue",
+            "estimated_impact": estimated_impact,
         },
     }
+
+
+def _normalize_insights_payload(body: dict) -> dict:
+    """
+    Accept flexible shapes:
+    - {"insights": {...}} where insights is full analyze response or {kpis, channel_breakdown} or {channel_breakdown}
+    - {"insights": [...]} (channel_breakdown list)
+    - {"channel_breakdown": [...]} / {"channels": [...]} / {"data": [...]} (treated as insights source)
+    """
+    if "insights" in body:
+        insights = body.get("insights")
+        if isinstance(insights, dict):
+            return insights
+        if isinstance(insights, list):
+            return {"channel_breakdown": insights}
+        raise ValueError("Invalid insights payload")
+
+    # Allow passing channel_breakdown/channels directly at top-level
+    if "channel_breakdown" in body or "channels" in body:
+        return body
+
+    return body
 
 
 @router.post("/recommendations")
@@ -49,18 +72,22 @@ async def recommendations(request: Request, file: UploadFile | None = File(None)
                 if not isinstance(body, dict):
                     return _error("Invalid JSON body")
 
-                if "insights" in body:
-                    insights = body.get("insights")
-                    if not isinstance(insights, dict):
-                        return _error("Invalid insights payload")
+                if "insights" in body or "channel_breakdown" in body or "channels" in body:
+                    insights = _normalize_insights_payload(body)
                 elif "data" in body:
                     data = body.get("data")
                     if not isinstance(data, list) or len(data) == 0:
                         return _error("No data available for analysis")
-                    df = pd.DataFrame(data)
-                    insights = calculate_insights(df)
+                    # If data looks like raw marketing rows, compute insights; if it's channel rows, use directly.
+                    first = data[0] if data and isinstance(data[0], dict) else {}
+                    raw_row_keys = {"date", "campaign", "spend", "revenue", "clicks", "conversions", "impressions"}
+                    if isinstance(first, dict) and raw_row_keys.intersection(first.keys()):
+                        df = pd.DataFrame(data)
+                        insights = calculate_insights(df)
+                    else:
+                        insights = {"channel_breakdown": data}
                 else:
-                    return _error("JSON body must contain 'insights' or 'data'")
+                    return _error("JSON body must contain 'insights', 'data', or 'channel_breakdown'")
             else:
                 return _error("Provide a CSV file or JSON body with 'data' or 'insights'")
 
