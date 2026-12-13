@@ -151,3 +151,68 @@ def get_analysis_history(user_id: str) -> list[dict[str, Any]]:
         return getattr(response, "data", None) or []
     except Exception:
         return []
+
+
+def get_all_analyses(user_id: str = "demo-user") -> list[dict[str, Any]]:
+    """Fetch all analyses for a user (newest first)."""
+    if supabase is None:
+        return []
+
+    try:
+        response = (
+            supabase.table("analyses")
+            .select("*")
+            .eq("user_id", user_id)
+            .order("created_at", desc=True)
+            .execute()
+        )
+        return getattr(response, "data", None) or []
+    except Exception:
+        return []
+
+
+def get_recommendation_states(user_id: str = "demo-user") -> list[dict[str, Any]]:
+    """
+    Fetch recommendation status rows. Supports both schema variants:
+    - recommendations_state (frontend schema)
+    - applied_recommendations (backend schema)
+    """
+    if supabase is None:
+        return []
+
+    # Preferred table
+    try:
+        response = (
+            supabase.table("recommendations_state")
+            .select("*")
+            .eq("user_id", user_id)
+            .execute()
+        )
+        rows = getattr(response, "data", None) or []
+        if rows:
+            return rows
+    except Exception:
+        pass
+
+    # Fallback table
+    try:
+        response = (
+            supabase.table("applied_recommendations")
+            .select("*")
+            .eq("user_id", user_id)
+            .execute()
+        )
+        rows = getattr(response, "data", None) or []
+        # Normalize to a common shape
+        normalized = []
+        for row in rows:
+            normalized.append(
+                {
+                    **row,
+                    "recommendation_id": row.get("recommendation_id") or row.get("id"),
+                    "status": row.get("status") or "applied",
+                }
+            )
+        return normalized
+    except Exception:
+        return []

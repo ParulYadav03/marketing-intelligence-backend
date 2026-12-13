@@ -6,7 +6,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 load_dotenv()
 
-from app.routes import analyze, recommendations, upload
+from app.routes import analyze, export, recommendations, upload
 
 app = FastAPI(title="Marketing Intelligence Backend")
 
@@ -35,6 +35,7 @@ app.add_middleware(
 app.include_router(upload.router, prefix="/api")
 app.include_router(analyze.router, prefix="/api")
 app.include_router(recommendations.router, prefix="/api")
+app.include_router(export.router, prefix="/api")
 
 
 @app.get("/health")
