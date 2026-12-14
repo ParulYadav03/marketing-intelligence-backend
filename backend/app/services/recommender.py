@@ -1,78 +1,48 @@
-﻿import os
+import json
+import math
+import os
 from typing import Any
 
 try:
-    import google.generativeai as genai
-except Exception:  # pragma: no cover - optional dependency/runtime
+    from google import genai
+except ImportError:  # pragma: no cover - surfaced as a service error at runtime
     genai = None
 
-
 PRIORITY_ORDER = {"High": 0, "Medium": 1, "Low": 2}
+ALLOWED_LEVELS = {"High", "Medium", "Low"}
+MAX_RECOMMENDATIONS = 8
+
+
+class RecommendationUnavailableError(RuntimeError):
+    """The configured AI provider could not generate recommendations."""
+
+
+class InvalidRecommendationResponseError(RuntimeError):
+    """The AI provider returned recommendations that do not match the contract."""
 
 
 def _to_float(value: Any, default: float = 0.0) -> float:
     try:
-        if value is None or value == "":
-            return default
-        return float(value)
+        number = float(value)
     except (TypeError, ValueError):
         return default
-
-
-def _rec(
-    rec_id: str,
-    *,
-    title: str,
-    description: str,
-    priority: str,
-    channel: str,
-    impact: str,
-    effort: str,
-    action: str,
-    reason: str,
-    roi: float = 0.0,
-) -> dict[str, Any]:
-    return {
-        "id": rec_id,
-        "title": title,
-        "description": description,
-        "priority": priority,
-        "channel": channel,
-        "impact": impact,
-        "effort": effort,
-        "action": action,
-        "reason": reason,
-        "_roi": roi,  # internal sort aid; stripped before returning
-    }
+    return number if math.isfinite(number) else default
 
 
 def _extract_channel_breakdown(insights: Any) -> list[dict[str, Any]]:
-    """Accept flexible input shapes and extract channel rows."""
     if isinstance(insights, list):
-        # Could be a raw channel_breakdown list
-        return [x for x in insights if isinstance(x, dict)]
-
+        return [row for row in insights if isinstance(row, dict)]
     if not isinstance(insights, dict):
         return []
 
-    # Common shapes:
-    # - full analyze response: {kpis, channel_breakdown, ...}
-    # - {insights: {...}} wrapper
-    # - {channels: [...]}
-    # - {data: [...]}
-    # - {channel_breakdown: [...]}
     for key in ("channel_breakdown", "channels", "data"):
-        val = insights.get(key)
-        if isinstance(val, list):
-            return [x for x in val if isinstance(x, dict)]
+        value = insights.get(key)
+        if isinstance(value, list):
+            return [row for row in value if isinstance(row, dict)]
 
-    # Nested wrapper: {"insights": {"channel_breakdown": ...}}
     nested = insights.get("insights")
-    if isinstance(nested, dict):
+    if isinstance(nested, (dict, list)):
         return _extract_channel_breakdown(nested)
-    if isinstance(nested, list):
-        return [x for x in nested if isinstance(x, dict)]
-
     return []
 
 
@@ -83,321 +53,169 @@ def _extract_kpis(insights: Any) -> dict[str, Any]:
     if isinstance(kpis, dict):
         return kpis
     nested = insights.get("insights")
-    if isinstance(nested, dict):
-        kpis = nested.get("kpis")
-        if isinstance(kpis, dict):
-            return kpis
-    # Sometimes the insights object itself is KPI-like
-    if "roi" in insights or "total_spend" in insights or "ctr" in insights:
+    if isinstance(nested, dict) and isinstance(nested.get("kpis"), dict):
+        return nested["kpis"]
+    if any(key in insights for key in ("roi", "total_spend", "ctr")):
         return insights
     return {}
 
 
-def _get_gemini_model():
+def _build_metrics_context(insights: Any) -> tuple[dict[str, Any], dict[str, dict[str, float]]]:
+    channels: list[dict[str, Any]] = []
+    channel_metrics: dict[str, dict[str, float]] = {}
+
+    for row in _extract_channel_breakdown(insights):
+        name = str(row.get("channel") or row.get("name") or "").strip()
+        if not name:
+            continue
+        spend = _to_float(row.get("spend"))
+        revenue = _to_float(row.get("revenue"))
+        roi = _to_float(row.get("roi"))
+        if row.get("roi") is None and spend:
+            roi = ((revenue - spend) / spend) * 100
+        metrics = {
+            "spend": spend,
+            "revenue": revenue,
+            "roi": roi,
+            "conversions": _to_float(row.get("conversions")),
+            "clicks": _to_float(row.get("clicks")),
+        }
+        channels.append({"channel": name, **metrics})
+        channel_metrics[name.casefold()] = metrics
+
+    kpis = _extract_kpis(insights)
+    context: dict[str, Any] = {
+        "kpis": {
+            key: _to_float(kpis.get(key))
+            for key in (
+                "total_spend",
+                "total_revenue",
+                "total_conversions",
+                "total_clicks",
+                "total_impressions",
+                "roi",
+                "ctr",
+                "cpc",
+                "cost_per_conversion",
+            )
+            if kpis.get(key) is not None
+        },
+        "channels": channels,
+    }
+
+    if isinstance(insights, dict):
+        raw = insights.get("insights")
+        for key, limit in (("top_campaigns", 5), ("daily_trend", 14), ("insights_text", 5)):
+            value = insights.get(key)
+            if value is None and isinstance(raw, dict):
+                value = raw.get(key)
+            if isinstance(value, list):
+                context[key] = value[:limit]
+
+    if not channels and not context["kpis"]:
+        raise ValueError("No marketing metrics available to generate recommendations")
+    return context, channel_metrics
+
+
+def _get_client():
     api_key = os.getenv("GEMINI_API_KEY")
-    if not api_key or genai is None:
-        return None
+    if not api_key:
+        raise RecommendationUnavailableError("GEMINI_API_KEY is not configured")
+    if genai is None:
+        raise RecommendationUnavailableError("The Google Gen AI package is not installed")
     try:
-        genai.configure(api_key=api_key)
-        return genai.GenerativeModel("gemini-1.5-flash")
-    except Exception:
-        return None
+        return genai.Client(api_key=api_key)
+    except Exception as exc:
+        raise RecommendationUnavailableError("Could not initialize the AI provider") from exc
 
 
-def _gemini_reason(model: Any, *, channel: str, roi: float, action: str, fallback: str) -> str:
-    if model is None:
-        return fallback
+def _recommendation_prompt(context: dict[str, Any]) -> str:
+    metrics_json = json.dumps(context, ensure_ascii=False, allow_nan=False)
+    return f"""You are a marketing analyst. Create actionable recommendations using only the supplied metrics.
+Return a JSON object with one key, "recommendations", containing up to {MAX_RECOMMENDATIONS} recommendations.
+Each item must contain: title, description, priority, channel, impact, effort, action, reason.
+priority, impact, and effort must each be exactly High, Medium, or Low.
+Use a channel name exactly as supplied. If there are no channel rows, use "All".
+Ground each reason in the supplied figures. Do not invent benchmarks, causes, or predicted percentages/revenue.
+Do not return a recommendation unless the data supports a specific action. Return an empty array if no action is justified.
+
+Supplied metrics:
+{metrics_json}
+"""
+
+
+def _parse_recommendations(
+    response_text: str,
+    channel_metrics: dict[str, dict[str, float]],
+) -> list[dict[str, Any]]:
     try:
-        prompt = (
-            f"Write 1 line human-readable reason why {channel} with ROI {roi}% should {action}. "
-            "Keep it short, business tone."
-        )
-        response = model.generate_content(prompt)
-        text = (getattr(response, "text", None) or "").strip()
-        return text or fallback
-    except Exception:
-        return fallback
+        payload = json.loads(response_text)
+    except (TypeError, json.JSONDecodeError) as exc:
+        raise InvalidRecommendationResponseError("AI response was not valid JSON") from exc
+
+    raw_recommendations = (
+        payload.get("recommendations") if isinstance(payload, dict) else None
+    )
+    if not isinstance(raw_recommendations, list):
+        raise InvalidRecommendationResponseError("AI response did not contain a recommendations list")
+    if len(raw_recommendations) > MAX_RECOMMENDATIONS:
+        raise InvalidRecommendationResponseError("AI returned too many recommendations")
+
+    recommendations: list[dict[str, Any]] = []
+    for item in raw_recommendations:
+        if not isinstance(item, dict):
+            raise InvalidRecommendationResponseError("AI returned an invalid recommendation")
+
+        channel = str(item.get("channel") or "").strip()
+        metrics = channel_metrics.get(channel.casefold())
+        if metrics is None and not (not channel_metrics and channel.casefold() == "all"):
+            raise InvalidRecommendationResponseError("AI returned an unknown channel")
+
+        text_fields = ("title", "description", "action", "reason")
+        normalized = {
+            key: str(item.get(key) or "").strip()
+            for key in text_fields
+        }
+        if not all(normalized.values()):
+            raise InvalidRecommendationResponseError("AI recommendation is missing required text")
+
+        levels = {
+            key: str(item.get(key) or "").strip().title()
+            for key in ("priority", "impact", "effort")
+        }
+        if any(value not in ALLOWED_LEVELS for value in levels.values()):
+            raise InvalidRecommendationResponseError("AI recommendation has an invalid priority or effort")
+
+        recommendation = {
+            "id": f"rec-{len(recommendations) + 1}",
+            **normalized,
+            **levels,
+            "channel": channel if channel_metrics else "All",
+        }
+        if metrics is not None:
+            recommendation.update(metrics)
+        recommendations.append(recommendation)
+
+    recommendations.sort(
+        key=lambda item: PRIORITY_ORDER[item["priority"]],
+    )
+    return recommendations
 
 
 def generate_recommendations(insights: dict) -> list[dict[str, Any]]:
-    """Generate prioritized per-channel recommendations from insights output."""
-    channel_breakdown = _extract_channel_breakdown(insights)
-    kpis = _extract_kpis(insights)
-
-    recommendations: list[dict[str, Any]] = []
-    counter = 1
-
-    def next_id() -> str:
-        nonlocal counter
-        rec_id = f"rec-{counter}"
-        counter += 1
-        return rec_id
-
-    # Per-channel rules - loop over EVERY channel
-    for ch in channel_breakdown:
-        channel = str(ch.get("channel") or ch.get("name") or "Unknown")
-        spend = _to_float(ch.get("spend"), 0.0)
-        revenue = _to_float(ch.get("revenue"), 0.0)
-        roi = _to_float(ch.get("roi"), 0.0)
-        clicks = _to_float(ch.get("clicks"), 0.0)
-        conversions = _to_float(ch.get("conversions"), 0.0)
-
-        # a) High ROI - scale
-        if roi >= 300:
-            recommendations.append(
-                _rec(
-                    next_id(),
-                    title=f"Increase budget for {channel}",
-                    description=(
-                        f"{channel} is delivering exceptional returns. "
-                        f"Scaling budget can compound revenue growth."
-                    ),
-                    priority="High",
-                    channel=channel,
-                    impact="High",
-                    effort="Low",
-                    action=f"Increase budget by 20-30% for {channel}",
-                    reason=(
-                        f"{channel} has ROI {roi}% with spend ${spend} - "
-                        f"highest return, scaling will increase revenue"
-                    ),
-                    roi=roi,
-                )
-            )
-
-        # b) Low ROI - reduce/pause
-        elif roi < 100:
-            recommendations.append(
-                _rec(
-                    next_id(),
-                    title=f"Reduce spend on {channel}",
-                    description=(
-                        f"{channel} is underperforming relative to spend. "
-                        f"Reducing budget limits downside while you optimize."
-                    ),
-                    priority="High",
-                    channel=channel,
-                    impact="High",
-                    effort="Medium",
-                    action=f"Reduce budget by 30-50% or pause low-performing campaigns in {channel}",
-                    reason=(
-                        f"{channel} ROI is only {roi}% - spending ${spend} for ${revenue} revenue"
-                    ),
-                    roi=roi,
-                )
-            )
-
-        # c) Average ROI - optimize
-        elif 100 <= roi < 200:
-            recommendations.append(
-                _rec(
-                    next_id(),
-                    title=f"Optimize {channel} targeting",
-                    description=(
-                        f"{channel} shows moderate ROI. Targeted optimization can lift returns."
-                    ),
-                    priority="Medium",
-                    channel=channel,
-                    impact="Medium",
-                    effort="Medium",
-                    action="Test new creatives / audiences",
-                    reason=f"{channel} ROI {roi}% is average - optimization can improve it",
-                    roi=roi,
-                )
-            )
-
-        # 200 <= roi < 300: strong but below the "scale hard" threshold.
-        # Give an actionable recommendation so the channel is not ignored.
-        else:  # 200 <= roi < 300
-            recommendations.append(
-                _rec(
-                    next_id(),
-                    title=f"Scale up {channel} gradually",
-                    description=(
-                        f"{channel} has strong ROI. Gradual scaling can grow revenue with controlled risk."
-                    ),
-                    priority="High",
-                    channel=channel,
-                    impact="High",
-                    effort="Low",
-                    action=f"Increase budget by 10-20% for {channel}",
-                    reason=(
-                        f"{channel} has ROI {roi}% with spend ${spend} - strong return, scaling is recommended"
-                    ),
-                    roi=roi,
-                )
-            )
-
-        # d) Low conversion rate
-        if clicks > 0 and (conversions / clicks) < 0.02:
-            conv_rate = (conversions / clicks) * 100
-            recommendations.append(
-                _rec(
-                    next_id(),
-                    title=f"Improve landing page for {channel}",
-                    description=(
-                        f"{channel} is driving clicks but converting poorly. "
-                        f"Landing page and offer improvements can lift conversions."
-                    ),
-                    priority="Medium",
-                    channel=channel,
-                    impact="Medium",
-                    effort="Medium",
-                    action=f"Review and optimize landing page experience for {channel} traffic",
-                    reason=(
-                        f"{channel} conversion rate is {conv_rate:.2f}% ({conversions} conversions from {clicks} clicks)"
-                    ),
-                    roi=roi,
-                )
-            )
-
-    # If no channel breakdown but KPIs exist, generate at least 1 KPI-based recommendation.
-    if not channel_breakdown and kpis:
-        overall_roi = _to_float(kpis.get("roi"), 0.0)
-        ctr = _to_float(kpis.get("ctr"), 0.0)
-        cpc = _to_float(kpis.get("cpc"), 0.0)
-        cost_per_conversion = _to_float(kpis.get("cost_per_conversion"), 0.0)
-        total_spend = _to_float(kpis.get("total_spend"), 0.0)
-        total_revenue = _to_float(kpis.get("total_revenue"), 0.0)
-
-        if overall_roi < 100:
-            recommendations.append(
-                _rec(
-                    next_id(),
-                    title="Reduce overall spend",
-                    description="Overall ROI is below target. Tighten spend while improving efficiency.",
-                    priority="High",
-                    channel="All",
-                    impact="High",
-                    effort="Medium",
-                    action="Reduce budget by 20-30% across underperforming campaigns",
-                    reason=f"Overall ROI is only {overall_roi}% - spending ${total_spend} for ${total_revenue} revenue",
-                    roi=overall_roi,
-                )
-            )
-        elif overall_roi >= 300:
-            recommendations.append(
-                _rec(
-                    next_id(),
-                    title="Scale overall budget",
-                    description="Overall ROI is strong. Scaling can increase total revenue.",
-                    priority="High",
-                    channel="All",
-                    impact="High",
-                    effort="Low",
-                    action="Increase total budget by 20-30%",
-                    reason=f"Overall ROI is {overall_roi}% with spend ${total_spend} - strong return",
-                    roi=overall_roi,
-                )
-            )
-        else:
-            recommendations.append(
-                _rec(
-                    next_id(),
-                    title="Optimize campaign targeting",
-                    description="Overall ROI is moderate. Optimization can improve returns.",
-                    priority="Medium",
-                    channel="All",
-                    impact="Medium",
-                    effort="Medium",
-                    action="Test new creatives / audiences across campaigns",
-                    reason=f"Overall ROI {overall_roi}% is average - optimization can improve it",
-                    roi=overall_roi,
-                )
-            )
-
-        if ctr > 0 and ctr < 2:
-            recommendations.append(
-                _rec(
-                    next_id(),
-                    title="Improve ad creatives",
-                    description="CTR is below benchmark, limiting traffic quality.",
-                    priority="Medium",
-                    channel="All",
-                    impact="Medium",
-                    effort="Medium",
-                    action="Test new ad creatives and refresh messaging",
-                    reason=f"CTR is low at {ctr}%",
-                    roi=overall_roi,
-                )
-            )
-
-        if cpc > 100:
-            recommendations.append(
-                _rec(
-                    next_id(),
-                    title="Optimize targeting to reduce CPC",
-                    description="High CPC is reducing efficiency.",
-                    priority="Medium",
-                    channel="All",
-                    impact="Medium",
-                    effort="Medium",
-                    action="Refine audience targeting and bidding strategy",
-                    reason=f"CPC is high at {cpc}",
-                    roi=overall_roi,
-                )
-            )
-
-        if cost_per_conversion > 100:
-            recommendations.append(
-                _rec(
-                    next_id(),
-                    title="Improve landing page",
-                    description="Conversion efficiency is low relative to spend.",
-                    priority="Medium",
-                    channel="All",
-                    impact="Medium",
-                    effort="Medium",
-                    action="Optimize landing page UX and conversion funnel",
-                    reason=f"Cost per conversion is high at {cost_per_conversion}",
-                    roi=overall_roi,
-                )
-            )
-
-    # Fallback only when there is truly no channel data and no KPIs
-    if not recommendations:
-        recommendations.append(
-            _rec(
-                "rec-1",
-                title="Keep monitoring performance",
-                description="No channel or KPI data available to generate recommendations.",
-                priority="Low",
-                channel="All",
-                impact="Low",
-                effort="Low",
-                action="Continue monitoring KPIs and trends",
-                reason="No analyzable data was provided",
-                roi=0.0,
-            )
+    """Ask the configured LLM to produce recommendations grounded in analysis metrics."""
+    context, channel_metrics = _build_metrics_context(insights)
+    client = _get_client()
+    try:
+        response = client.models.generate_content(
+            model=os.getenv("GEMINI_MODEL") or "gemini-2.5-flash",
+            contents=_recommendation_prompt(context),
+            config={"response_mime_type": "application/json"},
         )
+    except Exception as exc:
+        raise RecommendationUnavailableError("The AI provider could not generate recommendations") from exc
 
-    # Optional Gemini enrichment (fallback to rule-based reason on any failure)
-    model = _get_gemini_model()
-    if model is not None:
-        for rec in recommendations:
-            fallback_reason = rec.get("reason", "")
-            ai_reason = _gemini_reason(
-                model,
-                channel=str(rec.get("channel", "Unknown")),
-                roi=_to_float(rec.get("_roi"), 0.0),
-                action=str(rec.get("action", "")),
-                fallback=fallback_reason,
-            )
-            if ai_reason:
-                rec["reason"] = ai_reason
-                rec["description"] = ai_reason
-
-    # Sort: High priority first, then by ROI difference (more extreme first)
-    def sort_key(r: dict[str, Any]):
-        priority_rank = PRIORITY_ORDER.get(r.get("priority", "Low"), 99)
-        roi = _to_float(r.get("_roi"), 0.0)
-        roi_diff = abs(roi - 100)
-        return (priority_rank, -roi_diff)
-
-    recommendations.sort(key=sort_key)
-
-    # Strip internal field
-    for r in recommendations:
-        r.pop("_roi", None)
-
-    return recommendations
+    response_text = getattr(response, "text", None)
+    if not isinstance(response_text, str) or not response_text.strip():
+        raise InvalidRecommendationResponseError("AI provider returned an empty response")
+    return _parse_recommendations(response_text, channel_metrics)

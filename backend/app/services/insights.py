@@ -3,8 +3,8 @@ import os
 import pandas as pd
 
 try:
-    import google.generativeai as genai
-except Exception:  # pragma: no cover - optional dependency/runtime
+    from google import genai
+except ImportError:  # pragma: no cover - optional dependency/runtime
     genai = None
 
 
@@ -27,22 +27,24 @@ def _native(value):
     return value
 
 
-def _get_gemini_model():
+def _get_gemini_client():
     api_key = os.getenv("GEMINI_API_KEY")
     if not api_key or genai is None:
         return None
     try:
-        genai.configure(api_key=api_key)
-        return genai.GenerativeModel("gemini-1.5-flash")
+        return genai.Client(api_key=api_key)
     except Exception:
         return None
 
 
-def _gemini_text(model, prompt: str, fallback: str) -> str:
-    if model is None:
+def _gemini_text(client, prompt: str, fallback: str) -> str:
+    if client is None:
         return fallback
     try:
-        response = model.generate_content(prompt)
+        response = client.models.generate_content(
+            model=os.getenv("GEMINI_MODEL") or "gemini-2.5-flash",
+            contents=prompt,
+        )
         text = (getattr(response, "text", None) or "").strip()
         return text or fallback
     except Exception:
@@ -192,27 +194,23 @@ def calculate_insights(df: pd.DataFrame) -> dict:
         insights_text.append("No campaign data available.")
 
     # Optional Gemini enrichment for insights text (fallback to rule-based on any failure)
-    model = _get_gemini_model()
-    if model is not None:
-        try:
-            context = {
-                "kpis": kpis,
-                "top_channel": channel_breakdown[0] if channel_breakdown else None,
-                "best_day": max(daily_trend, key=lambda x: x["revenue"]) if daily_trend else None,
-                "top_campaign": top_campaigns[0] if top_campaigns else None,
-            }
-            prompt = (
-                "Write exactly 3 short business-tone marketing insight lines as a plain numbered-free list separated by newlines. "
-                "Use this data: " + str(context)
-            )
-            response = model.generate_content(prompt)
-            text_out = (getattr(response, "text", None) or "").strip()
-            if text_out:
-                lines = [line.strip('-* 0123456789.\t') for line in text_out.splitlines() if line.strip()]
-                if len(lines) >= 3:
-                    insights_text = lines[:3]
-        except Exception:
-            pass  # keep rule-based insights_text
+    client = _get_gemini_client()
+    if client is not None:
+        context = {
+            "kpis": kpis,
+            "top_channel": channel_breakdown[0] if channel_breakdown else None,
+            "best_day": max(daily_trend, key=lambda x: x["revenue"]) if daily_trend else None,
+            "top_campaign": top_campaigns[0] if top_campaigns else None,
+        }
+        prompt = (
+            "Write exactly 3 short business-tone marketing insight lines as a plain numbered-free list separated by newlines. "
+            "Use this data: " + str(context)
+        )
+        text_out = _gemini_text(client, prompt, "")
+        if text_out:
+            lines = [line.strip('-* 0123456789.\t') for line in text_out.splitlines() if line.strip()]
+            if len(lines) >= 3:
+                insights_text = lines[:3]
 
     return {
         "kpis": kpis,

@@ -1,6 +1,9 @@
-﻿import pandas as pd
+﻿import logging
+
+import pandas as pd
 from fastapi import APIRouter, File, Request, UploadFile
 from fastapi.responses import JSONResponse
+from starlette.concurrency import run_in_threadpool
 
 from app.services.csv_parser import parse_csv
 from app.services.db import (
@@ -10,10 +13,15 @@ from app.services.db import (
     save_applied,
 )
 from app.services.insights import calculate_insights
-from app.services.recommender import generate_recommendations
+from app.services.recommender import (
+    InvalidRecommendationResponseError,
+    RecommendationUnavailableError,
+    generate_recommendations,
+)
 from app.utils.sample_data import get_sample_data
 
 router = APIRouter(tags=["recommendations"])
+logger = logging.getLogger(__name__)
 
 
 def _error(message: str, status_code: int = 400) -> JSONResponse:
@@ -22,14 +30,13 @@ def _error(message: str, status_code: int = 400) -> JSONResponse:
 
 def _build_response(recommendations: list[dict]) -> dict:
     high_count = sum(1 for r in recommendations if r.get("priority") == "High")
-    estimated_impact = f"+{high_count * 15}% Revenue" if high_count > 0 else "+10% Revenue"
     return {
         "success": True,
         "count": len(recommendations),
         "recommendations": recommendations,
         "summary": {
             "high_count": high_count,
-            "estimated_impact": estimated_impact,
+            "estimated_impact": "Directional; validate results after rollout.",
         },
     }
 
@@ -97,13 +104,20 @@ async def recommendations(request: Request, file: UploadFile | None = File(None)
             else:
                 return _error("Provide a CSV file or JSON body with 'data' or 'insights'")
 
-        recs = generate_recommendations(insights)
+        recs = await run_in_threadpool(generate_recommendations, insights)
         return _build_response(recs)
 
+    except RecommendationUnavailableError:
+        logger.exception("AI recommendation service is unavailable")
+        return _error("AI is unavailable, please try again.", status_code=503)
+    except InvalidRecommendationResponseError:
+        logger.exception("AI returned an invalid recommendation response")
+        return _error("AI returned an unusable response. Please try again.", status_code=502)
     except ValueError as exc:
         return _error(str(exc))
-    except Exception as exc:
-        return _error(f"Failed to generate recommendations: {str(exc)}")
+    except Exception:
+        logger.exception("Failed to generate recommendations")
+        return _error("Failed to generate recommendations. Please try again.", status_code=500)
 
 
 @router.get("/recommendations/sample")
@@ -113,10 +127,18 @@ def recommendations_sample():
         insights = calculate_insights(df)
         recs = generate_recommendations(insights)
         return _build_response(recs)
+
+    except RecommendationUnavailableError:
+        logger.exception("AI recommendation service is unavailable")
+        return _error("AI is unavailable, please try again.", status_code=503)
+    except InvalidRecommendationResponseError:
+        logger.exception("AI returned an invalid recommendation response")
+        return _error("AI returned an unusable response. Please try again.", status_code=502)
     except ValueError as exc:
         return _error(str(exc))
-    except Exception as exc:
-        return _error(f"Failed to generate recommendations: {str(exc)}")
+    except Exception:
+        logger.exception("Failed to generate sample recommendations")
+        return _error("Failed to generate recommendations. Please try again.", status_code=500)
 
 @router.post("/recommendations/apply")
 async def apply_recommendation(request: Request):

@@ -1,8 +1,40 @@
-﻿from fastapi.testclient import TestClient
+﻿import json
+from types import SimpleNamespace
+
+import pytest
+from fastapi.testclient import TestClient
 
 from app.main import app
+from app.routes import recommendations as recommendations_route
+from app.services import recommender
 
 client = TestClient(app)
+
+
+@pytest.fixture(autouse=True)
+def mock_route_recommendations(monkeypatch):
+    def generate(insights):
+        channels = recommender._extract_channel_breakdown(insights)
+        names = [
+            str(row.get("channel") or row.get("name") or "Unknown")
+            for row in channels
+        ] or ["All"]
+        return [
+            {
+                "id": f"rec-{index}",
+                "title": f"Review {channel} performance",
+                "description": f"Review the supplied metrics for {channel}.",
+                "priority": "High",
+                "channel": channel,
+                "impact": "Medium",
+                "effort": "Low",
+                "action": f"Review {channel} campaign allocation",
+                "reason": f"Use the supplied performance data for {channel}.",
+            }
+            for index, channel in enumerate(names, start=1)
+        ]
+
+    monkeypatch.setattr(recommendations_route, "generate_recommendations", generate)
 
 
 SAMPLE_DATA = [
@@ -74,17 +106,99 @@ def test_recommendations_sample_returns_200():
     assert "summary" in body
     assert "high_count" in body["summary"]
     high_count = body["summary"]["high_count"]
-    expected_impact = f"+{high_count * 15}% Revenue" if high_count > 0 else "+10% Revenue"
-    assert body["summary"]["estimated_impact"] == expected_impact
+    assert body["summary"]["estimated_impact"] == "Directional; validate results after rollout."
 
 
-def test_recommendations_sorted_high_first():
+def test_ai_unavailable_returns_friendly_error(monkeypatch):
+    def unavailable(_insights):
+        raise recommender.RecommendationUnavailableError("missing credentials")
+
+    monkeypatch.setattr(recommendations_route, "generate_recommendations", unavailable)
     response = client.post("/api/recommendations", json={"data": SAMPLE_DATA})
-    assert response.status_code == 200
-    recs = response.json()["recommendations"]
-    rank = {"High": 0, "Medium": 1, "Low": 2}
-    ranks = [rank[r["priority"]] for r in recs]
-    assert ranks == sorted(ranks)
+
+    assert response.status_code == 503
+    assert response.json()["error"] == "AI is unavailable, please try again."
+
+
+def test_llm_generates_recommendations_and_server_attaches_source_metrics(monkeypatch):
+    generated_prompt = {}
+
+    class FakeModels:
+        def generate_content(self, *, model, contents, config):
+            generated_prompt["model"] = model
+            generated_prompt["contents"] = contents
+            generated_prompt["config"] = config
+            return SimpleNamespace(
+                text=json.dumps(
+                    {
+                        "recommendations": [
+                            {
+                                "title": "Test a smaller budget adjustment",
+                                "description": "Use a controlled test before scaling.",
+                                "priority": "Medium",
+                                "channel": "Meta",
+                                "impact": "Medium",
+                                "effort": "Low",
+                                "action": "Run a controlled budget test",
+                                "reason": "Meta produced $300 revenue from $100 spend.",
+                                "spend": 999999,
+                                "roi": 999999,
+                            },
+                            {
+                                "title": "Scale the proven campaign",
+                                "description": "Increase investment gradually.",
+                                "priority": "High",
+                                "channel": "Meta",
+                                "impact": "High",
+                                "effort": "Medium",
+                                "action": "Increase budget gradually",
+                                "reason": "Meta ROI is 200% based on supplied spend and revenue.",
+                            },
+                        ]
+                    }
+                )
+            )
+
+    class FakeClient:
+        models = FakeModels()
+
+    monkeypatch.setattr(recommender, "_get_client", lambda: FakeClient())
+    generated = recommender.generate_recommendations(
+        {
+            "kpis": {"total_spend": 100, "total_revenue": 300},
+            "channel_breakdown": [
+                {"channel": "Meta", "spend": 100, "revenue": 300, "roi": 200}
+            ],
+        }
+    )
+
+    assert "Meta" in generated_prompt["contents"]
+    assert generated_prompt["config"]["response_mime_type"] == "application/json"
+    assert generated[0]["priority"] == "High"
+    assert generated[0]["spend"] == 100
+    assert generated[0]["roi"] == 200
+    assert generated[1]["spend"] == 100
+
+
+def test_llm_invalid_json_is_rejected(monkeypatch):
+    class FakeModels:
+        def generate_content(self, *, model, contents, config):
+            return SimpleNamespace(text="not json")
+
+    class FakeClient:
+        models = FakeModels()
+
+    monkeypatch.setattr(recommender, "_get_client", lambda: FakeClient())
+    with pytest.raises(recommender.InvalidRecommendationResponseError):
+        recommender.generate_recommendations(
+            {"channel_breakdown": [{"channel": "Meta", "spend": 100, "revenue": 300}]}
+        )
+
+
+def test_recommendations_require_gemini_configuration(monkeypatch):
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    with pytest.raises(recommender.RecommendationUnavailableError):
+        recommender._get_client()
 
 
 def test_recommendations_per_channel_high_roi_case():
@@ -107,4 +221,4 @@ def test_recommendations_per_channel_high_roi_case():
     assert "Email" in channels
     assert "Google" in channels
     assert body["summary"]["high_count"] == len(recs)
-    assert body["summary"]["estimated_impact"] == f"+{len(recs) * 15}% Revenue"
+    assert body["summary"]["estimated_impact"] == "Directional; validate results after rollout."
