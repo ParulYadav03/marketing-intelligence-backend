@@ -105,3 +105,16 @@ def test_analyze_json_rejects_invalid_numeric_values():
     assert response.status_code == 400
     assert "Invalid numeric data" in response.json()["error"]
     assert "spend at row 2" in response.json()["error"]
+
+
+def test_analyze_json_rejects_invalid_dates_instead_of_dropping_rows():
+    invalid_data = [
+        SAMPLE_DATA[0],
+        dict(SAMPLE_DATA[1], date="not-a-date"),
+    ]
+
+    response = client.post("/api/analyze", json={"data": invalid_data})
+
+    assert response.status_code == 400
+    assert "Invalid date data" in response.json()["error"]
+    assert "date at row 3" in response.json()["error"]

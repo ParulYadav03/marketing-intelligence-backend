@@ -1,6 +1,9 @@
 import pandas as pd
 
-from app.utils.data_validation import validate_and_convert_numeric_columns
+from app.utils.data_validation import (
+    validate_and_convert_date_column,
+    validate_and_convert_numeric_columns,
+)
 
 def _safe_div(numerator: float, denominator: float) -> float:
     if denominator == 0:
@@ -42,13 +45,11 @@ def calculate_insights(df: pd.DataFrame) -> dict:
     if missing:
         raise ValueError(f"Missing required columns: {', '.join(missing)}")
 
-    data["date"] = pd.to_datetime(data["date"], errors="coerce")
+    data = validate_and_convert_date_column(data)
     data = validate_and_convert_numeric_columns(
         data,
         ["spend", "revenue", "clicks", "conversions", "impressions"],
     )
-
-    data = data.dropna(subset=["date"])
     if data.empty:
         raise ValueError("No valid dated rows available for analysis")
 

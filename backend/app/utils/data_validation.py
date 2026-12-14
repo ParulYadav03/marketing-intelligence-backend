@@ -4,6 +4,24 @@ from typing import Iterable
 import pandas as pd
 
 
+def validate_and_convert_date_column(
+    data: pd.DataFrame,
+    column: str = "date",
+) -> pd.DataFrame:
+    dates = pd.to_datetime(data[column], errors="coerce", format="mixed")
+    invalid_indexes = data.index[dates.isna()]
+
+    if len(invalid_indexes):
+        invalid_rows = [int(index) + 2 for index in invalid_indexes[:5]]
+        details = ", ".join(f"{column} at row {row}" for row in invalid_rows)
+        remaining = len(invalid_indexes) - len(invalid_rows)
+        if remaining:
+            details += f", and {remaining} more"
+        raise ValueError(f"Invalid date data: {details}. Use valid dates.")
+
+    return data.assign(**{column: dates})
+
+
 def validate_and_convert_numeric_columns(
     data: pd.DataFrame,
     columns: Iterable[str],

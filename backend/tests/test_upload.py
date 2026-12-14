@@ -64,6 +64,35 @@ def test_upload_missing_column_returns_400():
     assert "impressions" in body["error"]
 
 
+def test_upload_rejects_invalid_date_with_row_number():
+    invalid_csv = VALID_CSV.replace("2026-04-01", "not-a-date", 1)
+
+    response = client.post(
+        "/api/upload",
+        files={"file": ("invalid-date.csv", io.BytesIO(_csv_bytes(invalid_csv)), "text/csv")},
+    )
+
+    assert response.status_code == 400
+    assert "Invalid date data" in response.json()["error"]
+    assert "date at row 2" in response.json()["error"]
+
+
+def test_upload_preserves_rows_with_zero_spend_and_revenue():
+    zero_metrics_csv = (
+        "date,campaign,channel,spend,revenue,clicks,conversions,impressions\n"
+        "2026-04-01,Organic,Search,0,0,12,2,100"
+    )
+
+    response = client.post(
+        "/api/upload",
+        files={"file": ("zero-metrics.csv", io.BytesIO(_csv_bytes(zero_metrics_csv)), "text/csv")},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["summary"]["total_rows"] == 1
+    assert response.json()["preview"][0]["spend"] == 0
+
+
 @pytest.mark.parametrize(
     ("column", "value"),
     [

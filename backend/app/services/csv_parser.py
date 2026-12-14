@@ -2,7 +2,10 @@ import io
 
 import pandas as pd
 
-from app.utils.data_validation import validate_and_convert_numeric_columns
+from app.utils.data_validation import (
+    validate_and_convert_date_column,
+    validate_and_convert_numeric_columns,
+)
 
 REQUIRED_COLUMNS = [
     "date",
@@ -41,26 +44,15 @@ def parse_csv(file_bytes: bytes) -> tuple[pd.DataFrame, dict]:
     df = df[REQUIRED_COLUMNS].copy()
 
     # Validate metric values before converting them; malformed values must not become zero.
-    df["date"] = pd.to_datetime(df["date"], errors="coerce")
+    df = validate_and_convert_date_column(df)
     df = validate_and_convert_numeric_columns(df, NUMERIC_COLUMNS)
-
-    # Drop rows where spend and revenue both 0
-    df = df[~((df["spend"] == 0) & (df["revenue"] == 0))].copy()
-
-    if df.empty:
-        raise ValueError("CSV file is empty")
 
     df = df.reset_index(drop=True)
 
-    # Date range (ignore NaT)
-    valid_dates = df["date"].dropna()
-    if valid_dates.empty:
-        date_range = {"start": None, "end": None}
-    else:
-        date_range = {
-            "start": valid_dates.min().date().isoformat(),
-            "end": valid_dates.max().date().isoformat(),
-        }
+    date_range = {
+        "start": df["date"].min().date().isoformat(),
+        "end": df["date"].max().date().isoformat(),
+    }
 
     channels = sorted(df["channel"].dropna().astype(str).unique().tolist())
 
