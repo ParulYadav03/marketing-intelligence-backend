@@ -68,6 +68,8 @@ def test_export_returns_csv_with_status_column(monkeypatch):
         "Title,Channel,Priority,Impact,Effort,Why (evidence from data),Status,Applied_Date"
     )
     assert "Increase Meta Budget" in body
+    assert "04/15/26" in body
+    assert "2026-04-15T10:00:00Z" not in body
     assert "Applied" in body
     assert "Pending" in body
 

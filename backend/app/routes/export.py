@@ -25,6 +25,17 @@ def _normalize_status(value: str | None) -> str:
     return "Pending"
 
 
+def _format_export_date(value: object) -> str:
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    try:
+        date = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return text
+    return date.strftime("%m/%d/%y")
+
+
 def _extract_recommendations_from_analysis(analysis: dict) -> list[dict]:
     # Frontend schema: raw_response.recommendations / recommendations
     raw = analysis.get("raw_response") if isinstance(analysis.get("raw_response"), dict) else {}
@@ -68,7 +79,9 @@ def _build_rows(user_id: str, status_filter: str) -> list[dict]:
             if status_filter != "all" and status.lower() != status_filter:
                 continue
 
-            applied_date = state.get("updated_at") or state.get("created_at") or ""
+            applied_date = _format_export_date(
+                state.get("updated_at") or state.get("created_at") or ""
+            )
             rows.append(
                 {
                     "Title": rec.get("title", ""),
@@ -98,7 +111,9 @@ def _build_rows(user_id: str, status_filter: str) -> list[dict]:
                     "Effort": rec.get("effort") or "",
                     "Why (evidence from data)": rec.get("reason") or rec.get("why") or "",
                     "Status": status,
-                    "Applied_Date": state.get("updated_at") or state.get("created_at") or "",
+                    "Applied_Date": _format_export_date(
+                        state.get("updated_at") or state.get("created_at") or ""
+                    ),
                 }
             )
 
