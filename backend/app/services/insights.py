@@ -1,5 +1,7 @@
 import pandas as pd
 
+from app.utils.data_validation import validate_and_convert_numeric_columns
+
 def _safe_div(numerator: float, denominator: float) -> float:
     if denominator == 0:
         return 0.0
@@ -41,8 +43,10 @@ def calculate_insights(df: pd.DataFrame) -> dict:
         raise ValueError(f"Missing required columns: {', '.join(missing)}")
 
     data["date"] = pd.to_datetime(data["date"], errors="coerce")
-    for col in ["spend", "revenue", "clicks", "conversions", "impressions"]:
-        data[col] = pd.to_numeric(data[col], errors="coerce").fillna(0)
+    data = validate_and_convert_numeric_columns(
+        data,
+        ["spend", "revenue", "clicks", "conversions", "impressions"],
+    )
 
     data = data.dropna(subset=["date"])
     if data.empty:

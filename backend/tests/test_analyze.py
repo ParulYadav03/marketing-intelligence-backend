@@ -95,3 +95,13 @@ def test_analyze_empty_data_returns_400():
     assert response.status_code == 400
     body = response.json()
     assert "error" in body
+
+
+def test_analyze_json_rejects_invalid_numeric_values():
+    invalid_data = [dict(SAMPLE_DATA[0], spend="not-a-number")]
+
+    response = client.post("/api/analyze", json={"data": invalid_data})
+
+    assert response.status_code == 400
+    assert "Invalid numeric data" in response.json()["error"]
+    assert "spend at row 2" in response.json()["error"]

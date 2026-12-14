@@ -2,6 +2,8 @@ import io
 
 import pandas as pd
 
+from app.utils.data_validation import validate_and_convert_numeric_columns
+
 REQUIRED_COLUMNS = [
     "date",
     "campaign",
@@ -38,10 +40,9 @@ def parse_csv(file_bytes: bytes) -> tuple[pd.DataFrame, dict]:
     # Keep only expected columns (in order)
     df = df[REQUIRED_COLUMNS].copy()
 
-    # Type conversions
+    # Validate metric values before converting them; malformed values must not become zero.
     df["date"] = pd.to_datetime(df["date"], errors="coerce")
-    for col in NUMERIC_COLUMNS:
-        df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0)
+    df = validate_and_convert_numeric_columns(df, NUMERIC_COLUMNS)
 
     # Drop rows where spend and revenue both 0
     df = df[~((df["spend"] == 0) & (df["revenue"] == 0))].copy()

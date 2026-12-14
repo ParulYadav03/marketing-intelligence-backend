@@ -1,5 +1,6 @@
 import io
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app.main import app
@@ -61,6 +62,32 @@ def test_upload_missing_column_returns_400():
     body = response.json()
     assert "error" in body
     assert "impressions" in body["error"]
+
+
+@pytest.mark.parametrize(
+    ("column", "value"),
+    [
+        ("spend", "not-a-number"),
+        ("revenue", ""),
+        ("clicks", "-1"),
+        ("impressions", "Infinity"),
+    ],
+)
+def test_upload_rejects_invalid_numeric_values(column, value):
+    headers = VALID_CSV.splitlines()[0].split(",")
+    row = VALID_CSV.splitlines()[1].split(",")
+    row[headers.index(column)] = value
+    invalid_csv = "\n".join([VALID_CSV.splitlines()[0], ",".join(row)])
+
+    response = client.post(
+        "/api/upload",
+        files={"file": ("invalid.csv", io.BytesIO(_csv_bytes(invalid_csv)), "text/csv")},
+    )
+
+    assert response.status_code == 400
+    assert "Invalid numeric data" in response.json()["error"]
+    assert column in response.json()["error"]
+    assert "row 2" in response.json()["error"]
 
 
 def test_upload_non_csv_returns_400():
