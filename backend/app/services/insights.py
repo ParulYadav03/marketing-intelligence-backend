@@ -41,11 +41,11 @@ def _gemini_text(client, prompt: str, fallback: str) -> str:
     if client is None:
         return fallback
     try:
-        response = client.models.generate_content(
-            model=os.getenv("GEMINI_MODEL") or "gemini-2.5-flash",
-            contents=prompt,
+        response = client.interactions.create(
+            model=os.getenv("GEMINI_MODEL") or "gemini-3.5-flash-lite",
+            input=prompt,
         )
-        text = (getattr(response, "text", None) or "").strip()
+        text = (getattr(response, "output_text", None) or "").strip()
         return text or fallback
     except Exception:
         return fallback

@@ -123,13 +123,13 @@ def test_ai_unavailable_returns_friendly_error(monkeypatch):
 def test_llm_generates_recommendations_and_server_attaches_source_metrics(monkeypatch):
     generated_prompt = {}
 
-    class FakeModels:
-        def generate_content(self, *, model, contents, config):
+    class FakeInteractions:
+        def create(self, *, model, input, response_format):
             generated_prompt["model"] = model
-            generated_prompt["contents"] = contents
-            generated_prompt["config"] = config
+            generated_prompt["input"] = input
+            generated_prompt["response_format"] = response_format
             return SimpleNamespace(
-                text=json.dumps(
+                output_text=json.dumps(
                     {
                         "recommendations": [
                             {
@@ -160,7 +160,7 @@ def test_llm_generates_recommendations_and_server_attaches_source_metrics(monkey
             )
 
     class FakeClient:
-        models = FakeModels()
+        interactions = FakeInteractions()
 
     monkeypatch.setattr(recommender, "_get_client", lambda: FakeClient())
     generated = recommender.generate_recommendations(
@@ -172,8 +172,9 @@ def test_llm_generates_recommendations_and_server_attaches_source_metrics(monkey
         }
     )
 
-    assert "Meta" in generated_prompt["contents"]
-    assert generated_prompt["config"]["response_mime_type"] == "application/json"
+    assert "Meta" in generated_prompt["input"]
+    assert generated_prompt["response_format"]["mime_type"] == "application/json"
+    assert generated_prompt["response_format"]["schema"]["required"] == ["recommendations"]
     assert generated[0]["priority"] == "High"
     assert generated[0]["spend"] == 100
     assert generated[0]["roi"] == 200
@@ -181,12 +182,12 @@ def test_llm_generates_recommendations_and_server_attaches_source_metrics(monkey
 
 
 def test_llm_invalid_json_is_rejected(monkeypatch):
-    class FakeModels:
-        def generate_content(self, *, model, contents, config):
-            return SimpleNamespace(text="not json")
+    class FakeInteractions:
+        def create(self, *, model, input, response_format):
+            return SimpleNamespace(output_text="not json")
 
     class FakeClient:
-        models = FakeModels()
+        interactions = FakeInteractions()
 
     monkeypatch.setattr(recommender, "_get_client", lambda: FakeClient())
     with pytest.raises(recommender.InvalidRecommendationResponseError):

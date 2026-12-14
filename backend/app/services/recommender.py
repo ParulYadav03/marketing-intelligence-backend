@@ -11,6 +11,39 @@ except ImportError:  # pragma: no cover - surfaced as a service error at runtime
 PRIORITY_ORDER = {"High": 0, "Medium": 1, "Low": 2}
 ALLOWED_LEVELS = {"High", "Medium", "Low"}
 MAX_RECOMMENDATIONS = 8
+DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
+RECOMMENDATION_RESPONSE_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "recommendations": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string"},
+                    "description": {"type": "string"},
+                    "priority": {"type": "string", "enum": ["High", "Medium", "Low"]},
+                    "channel": {"type": "string"},
+                    "impact": {"type": "string", "enum": ["High", "Medium", "Low"]},
+                    "effort": {"type": "string", "enum": ["High", "Medium", "Low"]},
+                    "action": {"type": "string"},
+                    "reason": {"type": "string"},
+                },
+                "required": [
+                    "title",
+                    "description",
+                    "priority",
+                    "channel",
+                    "impact",
+                    "effort",
+                    "action",
+                    "reason",
+                ],
+            },
+        },
+    },
+    "required": ["recommendations"],
+}
 
 
 class RecommendationUnavailableError(RuntimeError):
@@ -207,15 +240,19 @@ def generate_recommendations(insights: dict) -> list[dict[str, Any]]:
     context, channel_metrics = _build_metrics_context(insights)
     client = _get_client()
     try:
-        response = client.models.generate_content(
-            model=os.getenv("GEMINI_MODEL") or "gemini-2.5-flash",
-            contents=_recommendation_prompt(context),
-            config={"response_mime_type": "application/json"},
+        response = client.interactions.create(
+            model=os.getenv("GEMINI_MODEL") or DEFAULT_GEMINI_MODEL,
+            input=_recommendation_prompt(context),
+            response_format={
+                "type": "text",
+                "mime_type": "application/json",
+                "schema": RECOMMENDATION_RESPONSE_SCHEMA,
+            },
         )
     except Exception as exc:
         raise RecommendationUnavailableError("The AI provider could not generate recommendations") from exc
 
-    response_text = getattr(response, "text", None)
+    response_text = getattr(response, "output_text", None)
     if not isinstance(response_text, str) or not response_text.strip():
         raise InvalidRecommendationResponseError("AI provider returned an empty response")
     return _parse_recommendations(response_text, channel_metrics)
