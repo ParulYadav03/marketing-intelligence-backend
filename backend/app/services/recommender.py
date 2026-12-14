@@ -54,6 +54,14 @@ class InvalidRecommendationResponseError(RuntimeError):
     """The AI provider returned recommendations that do not match the contract."""
 
 
+class UnknownRecommendationChannelError(InvalidRecommendationResponseError):
+    """The AI provider selected a channel that is absent from the supplied data."""
+
+    def __init__(self, channel: str):
+        super().__init__("AI returned an unknown channel")
+        self.channel = channel
+
+
 def _to_float(value: Any, default: float = 0.0) -> float:
     try:
         number = float(value)
@@ -162,15 +170,32 @@ def _get_client():
         raise RecommendationUnavailableError("Could not initialize the AI provider") from exc
 
 
-def _recommendation_prompt(context: dict[str, Any]) -> str:
+def _recommendation_prompt(
+    context: dict[str, Any],
+    invalid_channel: str | None = None,
+) -> str:
     metrics_json = json.dumps(context, ensure_ascii=False, allow_nan=False)
+    allowed_channels = [
+        row["channel"]
+        for row in context["channels"]
+        if isinstance(row, dict) and isinstance(row.get("channel"), str)
+    ] or ["All"]
+    retry_instruction = ""
+    if invalid_channel is not None:
+        retry_instruction = (
+            f"\nYour previous response used the unknown channel {invalid_channel!r}. "
+            f"Regenerate the full response using only these allowed channel names: "
+            f"{json.dumps(allowed_channels, ensure_ascii=False)}."
+        )
     return f"""You are a marketing analyst. Create actionable recommendations using only the supplied metrics.
 Return a JSON object with one key, "recommendations", containing up to {MAX_RECOMMENDATIONS} recommendations.
 Each item must contain: title, description, priority, channel, impact, effort, action, reason.
 priority, impact, and effort must each be exactly High, Medium, or Low.
-Use a channel name exactly as supplied. If there are no channel rows, use "All".
+The only allowed channel names are: {json.dumps(allowed_channels, ensure_ascii=False)}. Use one exactly as written.
+If there are no channel rows, use "All".
 Ground each reason in the supplied figures. Do not invent benchmarks, causes, or predicted percentages/revenue.
 Do not return a recommendation unless the data supports a specific action. Return an empty array if no action is justified.
+{retry_instruction}
 
 Supplied metrics:
 {metrics_json}
@@ -180,6 +205,7 @@ Supplied metrics:
 def _parse_recommendations(
     response_text: str,
     channel_metrics: dict[str, dict[str, float]],
+    channel_names: dict[str, str],
 ) -> list[dict[str, Any]]:
     try:
         payload = json.loads(response_text)
@@ -202,7 +228,7 @@ def _parse_recommendations(
         channel = str(item.get("channel") or "").strip()
         metrics = channel_metrics.get(channel.casefold())
         if metrics is None and not (not channel_metrics and channel.casefold() == "all"):
-            raise InvalidRecommendationResponseError("AI returned an unknown channel")
+            raise UnknownRecommendationChannelError(channel)
 
         text_fields = ("title", "description", "action", "reason")
         normalized = {
@@ -223,7 +249,7 @@ def _parse_recommendations(
             "id": f"rec-{len(recommendations) + 1}",
             **normalized,
             **levels,
-            "channel": channel if channel_metrics else "All",
+            "channel": channel_names.get(channel.casefold(), "All"),
         }
         if metrics is not None:
             recommendation.update(metrics)
@@ -238,21 +264,38 @@ def _parse_recommendations(
 def generate_recommendations(insights: dict) -> list[dict[str, Any]]:
     """Ask the configured LLM to produce recommendations grounded in analysis metrics."""
     context, channel_metrics = _build_metrics_context(insights)
+    channel_names = {
+        row["channel"].casefold(): row["channel"]
+        for row in context["channels"]
+    }
     client = _get_client()
-    try:
-        response = client.interactions.create(
-            model=os.getenv("GEMINI_MODEL") or DEFAULT_GEMINI_MODEL,
-            input=_recommendation_prompt(context),
-            response_format={
-                "type": "text",
-                "mime_type": "application/json",
-                "schema": RECOMMENDATION_RESPONSE_SCHEMA,
-            },
-        )
-    except Exception as exc:
-        raise RecommendationUnavailableError("The AI provider could not generate recommendations") from exc
 
-    response_text = getattr(response, "output_text", None)
-    if not isinstance(response_text, str) or not response_text.strip():
-        raise InvalidRecommendationResponseError("AI provider returned an empty response")
-    return _parse_recommendations(response_text, channel_metrics)
+    def request_response(prompt: str) -> str:
+        try:
+            response = client.interactions.create(
+                model=os.getenv("GEMINI_MODEL") or DEFAULT_GEMINI_MODEL,
+                input=prompt,
+                response_format={
+                    "type": "text",
+                    "mime_type": "application/json",
+                    "schema": RECOMMENDATION_RESPONSE_SCHEMA,
+                },
+            )
+        except Exception as exc:
+            raise RecommendationUnavailableError(
+                "The AI provider could not generate recommendations"
+            ) from exc
+
+        response_text = getattr(response, "output_text", None)
+        if not isinstance(response_text, str) or not response_text.strip():
+            raise InvalidRecommendationResponseError("AI provider returned an empty response")
+        return response_text
+
+    try:
+        response_text = request_response(_recommendation_prompt(context))
+        return _parse_recommendations(response_text, channel_metrics, channel_names)
+    except UnknownRecommendationChannelError as exc:
+        response_text = request_response(
+            _recommendation_prompt(context, invalid_channel=exc.channel)
+        )
+        return _parse_recommendations(response_text, channel_metrics, channel_names)

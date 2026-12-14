@@ -196,6 +196,116 @@ def test_llm_invalid_json_is_rejected(monkeypatch):
         )
 
 
+def test_llm_unknown_channel_retries_and_normalizes_matching_channel(monkeypatch):
+    class FakeInteractions:
+        def __init__(self):
+            self.calls = []
+            self.responses = [
+                {
+                    "recommendations": [
+                        {
+                            "title": "Improve TikTok performance",
+                            "description": "Review the campaign.",
+                            "priority": "Medium",
+                            "channel": "TikTok",
+                            "impact": "Medium",
+                            "effort": "Low",
+                            "action": "Review the campaign",
+                            "reason": "The input includes channel performance data.",
+                        }
+                    ]
+                },
+                {
+                    "recommendations": [
+                        {
+                            "title": "Improve Meta performance",
+                            "description": "Review the campaign.",
+                            "priority": "Medium",
+                            "channel": " meta ",
+                            "impact": "Medium",
+                            "effort": "Low",
+                            "action": "Review the campaign",
+                            "reason": "Meta produced $300 revenue from $100 spend.",
+                        }
+                    ]
+                },
+            ]
+
+        def create(self, *, model, input, response_format):
+            self.calls.append(input)
+            return SimpleNamespace(
+                output_text=json.dumps(self.responses[len(self.calls) - 1])
+            )
+
+    interactions = FakeInteractions()
+
+    class FakeClient:
+        pass
+
+    FakeClient.interactions = interactions
+    monkeypatch.setattr(recommender, "_get_client", lambda: FakeClient())
+
+    generated = recommender.generate_recommendations(
+        {
+            "channel_breakdown": [
+                {"channel": "Meta", "spend": 100, "revenue": 300}
+            ]
+        }
+    )
+
+    assert len(interactions.calls) == 2
+    assert "TikTok" in interactions.calls[1]
+    assert '["Meta"]' in interactions.calls[1]
+    assert generated[0]["channel"] == "Meta"
+    assert generated[0]["spend"] == 100
+
+
+def test_llm_unknown_channel_after_retry_is_rejected(monkeypatch):
+    invalid_response = json.dumps(
+        {
+            "recommendations": [
+                {
+                    "title": "Review performance",
+                    "description": "Review the campaign.",
+                    "priority": "Medium",
+                    "channel": "TikTok",
+                    "impact": "Medium",
+                    "effort": "Low",
+                    "action": "Review the campaign",
+                    "reason": "The input includes channel performance data.",
+                }
+            ]
+        }
+    )
+
+    class FakeInteractions:
+        def __init__(self):
+            self.calls = 0
+
+        def create(self, *, model, input, response_format):
+            self.calls += 1
+            return SimpleNamespace(output_text=invalid_response)
+
+    interactions = FakeInteractions()
+
+    class FakeClient:
+        pass
+
+    FakeClient.interactions = interactions
+    monkeypatch.setattr(recommender, "_get_client", lambda: FakeClient())
+
+    with pytest.raises(recommender.UnknownRecommendationChannelError):
+        recommender.generate_recommendations(
+            {
+                "channel_breakdown": [
+                    {"channel": "Meta", "spend": 100, "revenue": 300}
+                ]
+            }
+        )
+
+    assert interactions.calls == 2
+
+
 def test_recommendations_require_gemini_configuration(monkeypatch):
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     with pytest.raises(recommender.RecommendationUnavailableError):
