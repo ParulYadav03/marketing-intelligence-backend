@@ -2,6 +2,7 @@ import pandas as pd
 from fastapi import APIRouter, File, Request, UploadFile
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
+from starlette.concurrency import run_in_threadpool
 
 from app.services.csv_parser import parse_csv
 from app.services.db import get_analysis_history, get_latest_analysis, is_supabase_configured, save_analysis
@@ -52,7 +53,7 @@ async def analyze_data(request: Request, file: UploadFile | None = File(None)):
             else:
                 return _error("Provide a CSV file or JSON body with 'data'")
 
-        result = calculate_insights(df)
+        result = await run_in_threadpool(calculate_insights, df)
         return {"success": True, **result}
 
     except ValueError as exc:

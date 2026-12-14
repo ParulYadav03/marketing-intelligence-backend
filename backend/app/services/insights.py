@@ -1,12 +1,4 @@
-import os
-
 import pandas as pd
-
-try:
-    from google import genai
-except ImportError:  # pragma: no cover - optional dependency/runtime
-    genai = None
-
 
 def _safe_div(numerator: float, denominator: float) -> float:
     if denominator == 0:
@@ -25,30 +17,6 @@ def _native(value):
     if isinstance(value, float) and pd.isna(value):
         return 0.0
     return value
-
-
-def _get_gemini_client():
-    api_key = os.getenv("GEMINI_API_KEY")
-    if not api_key or genai is None:
-        return None
-    try:
-        return genai.Client(api_key=api_key)
-    except Exception:
-        return None
-
-
-def _gemini_text(client, prompt: str, fallback: str) -> str:
-    if client is None:
-        return fallback
-    try:
-        response = client.interactions.create(
-            model=os.getenv("GEMINI_MODEL") or "gemini-3.5-flash-lite",
-            input=prompt,
-        )
-        text = (getattr(response, "output_text", None) or "").strip()
-        return text or fallback
-    except Exception:
-        return fallback
 
 
 def calculate_insights(df: pd.DataFrame) -> dict:
@@ -192,25 +160,6 @@ def calculate_insights(df: pd.DataFrame) -> dict:
         insights_text.append(f"Top campaign is {top['campaign']}")
     else:
         insights_text.append("No campaign data available.")
-
-    # Optional Gemini enrichment for insights text (fallback to rule-based on any failure)
-    client = _get_gemini_client()
-    if client is not None:
-        context = {
-            "kpis": kpis,
-            "top_channel": channel_breakdown[0] if channel_breakdown else None,
-            "best_day": max(daily_trend, key=lambda x: x["revenue"]) if daily_trend else None,
-            "top_campaign": top_campaigns[0] if top_campaigns else None,
-        }
-        prompt = (
-            "Write exactly 3 short business-tone marketing insight lines as a plain numbered-free list separated by newlines. "
-            "Use this data: " + str(context)
-        )
-        text_out = _gemini_text(client, prompt, "")
-        if text_out:
-            lines = [line.strip('-* 0123456789.\t') for line in text_out.splitlines() if line.strip()]
-            if len(lines) >= 3:
-                insights_text = lines[:3]
 
     return {
         "kpis": kpis,
