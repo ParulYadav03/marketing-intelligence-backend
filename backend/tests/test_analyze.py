@@ -79,6 +79,28 @@ def test_analyze_post_json_returns_200_and_kpis():
     assert len(body["insights_text"]) == 3
 
 
+def test_analyze_processes_two_different_csvs_in_sequence():
+    def csv_for(spend, revenue):
+        return (
+            "date,campaign,channel,spend,revenue,clicks,conversions,impressions\n"
+            f"2026-04-01,Campaign,Search,{spend},{revenue},20,4,1000"
+        )
+
+    first = client.post(
+        "/api/analyze",
+        files={"file": ("first.csv", csv_for(100, 200).encode(), "text/csv")},
+    )
+    second = client.post(
+        "/api/analyze",
+        files={"file": ("second.csv", csv_for(700, 1400).encode(), "text/csv")},
+    )
+
+    assert first.status_code == second.status_code == 200
+    assert first.json()["kpis"]["total_spend"] == 100
+    assert second.json()["kpis"]["total_spend"] == 700
+    assert second.json()["kpis"]["total_revenue"] == 1400
+
+
 def test_analyze_sample_returns_200_and_channel_breakdown():
     response = client.get("/api/analyze/sample")
     assert response.status_code == 200

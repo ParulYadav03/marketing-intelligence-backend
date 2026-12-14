@@ -96,10 +96,10 @@ def main() -> int:
 
     states = {
         table: _check_postgrest_table(supabase_url, anon_key, table)
-        for table in ("analyses", "applied_recommendations")
+        for table in ("uploaded_files", "analyses", "recommendations_state")
     }
     if all(state is True for state in states.values()):
-        print("Both Supabase tables are available through PostgREST.")
+        print("All required Supabase tables are available through PostgREST.")
         return 0
 
     print(f"SQL schema file: {SCHEMA_PATH}")

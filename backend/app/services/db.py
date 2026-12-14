@@ -1,4 +1,5 @@
 import os
+from datetime import datetime, timezone
 from typing import Any
 
 try:
@@ -26,21 +27,29 @@ def is_supabase_configured() -> bool:
 
 
 def save_applied(data: dict[str, Any]) -> dict[str, Any]:
-    """Insert an applied recommendation into Supabase. Returns a status dict."""
+    """Upsert an applied recommendation using the shared Supabase schema."""
     if supabase is None:
         return {"ok": False, "saved_to": "memory", "data": data}
 
+    recommendation = {
+        key: data.get(key)
+        for key in ("title", "channel", "action", "priority")
+        if data.get(key) is not None
+    }
     payload = {
         "recommendation_id": data.get("recommendation_id"),
-        "title": data.get("title"),
-        "channel": data.get("channel"),
-        "action": data.get("action"),
-        "priority": data.get("priority"),
         "user_id": data.get("user_id", "demo-user"),
+        "status": "applied",
+        "recommendation": recommendation,
+        "updated_at": datetime.now(timezone.utc).isoformat(),
     }
 
     try:
-        response = supabase.table("applied_recommendations").insert(payload).execute()
+        response = (
+            supabase.table("recommendations_state")
+            .upsert(payload, on_conflict="user_id,recommendation_id")
+            .execute()
+        )
         rows = getattr(response, "data", None) or []
         return {"ok": True, "saved_to": "supabase", "data": rows[0] if rows else payload}
     except Exception as exc:
@@ -60,13 +69,22 @@ def get_applied_with_status(user_id: str = "demo-user") -> tuple[list[dict[str, 
 
     try:
         response = (
-            supabase.table("applied_recommendations")
+            supabase.table("recommendations_state")
             .select("*")
             .eq("user_id", user_id)
-            .order("created_at", desc=True)
+            .eq("status", "applied")
+            .order("updated_at", desc=True)
             .execute()
         )
-        return getattr(response, "data", None) or [], True
+        rows = getattr(response, "data", None) or []
+        applied = [
+            {
+                **(row.get("recommendation") if isinstance(row.get("recommendation"), dict) else {}),
+                **row,
+            }
+            for row in rows
+        ]
+        return applied, True
     except Exception:
         return [], False
 
@@ -78,7 +96,7 @@ def delete_applied(rec_id: str, user_id: str = "demo-user") -> dict[str, Any]:
 
     try:
         (
-            supabase.table("applied_recommendations")
+            supabase.table("recommendations_state")
             .delete()
             .eq("recommendation_id", rec_id)
             .eq("user_id", user_id)
@@ -96,13 +114,21 @@ def save_analysis(
     channel_breakdown: list[dict[str, Any]],
     insights: Any,
 ) -> dict[str, Any]:
-    """Insert an analysis record into Supabase."""
-    payload = {
-        "user_id": user_id,
-        "file_name": file_name,
+    """Insert an analysis record using columns from the shared Supabase schema."""
+    raw_response = {
         "kpis": kpis,
         "channel_breakdown": channel_breakdown,
         "insights": insights,
+    }
+    payload = {
+        "user_id": user_id,
+        "file_name": file_name,
+        "summary": {
+            "kpis": kpis,
+            "channel_breakdown": channel_breakdown,
+        },
+        "insights": insights,
+        "raw_response": raw_response,
     }
     if supabase is None:
         return {"ok": False, "saved_to": "memory", "data": payload}
@@ -172,47 +198,18 @@ def get_all_analyses(user_id: str = "demo-user") -> list[dict[str, Any]]:
 
 
 def get_recommendation_states(user_id: str = "demo-user") -> list[dict[str, Any]]:
-    """
-    Fetch recommendation status rows. Supports both schema variants:
-    - recommendations_state (frontend schema)
-    - applied_recommendations (backend schema)
-    """
+    """Fetch recommendation status rows from the shared Supabase schema."""
     if supabase is None:
         return []
 
-    # Preferred table
     try:
-        response = (
+        return (
             supabase.table("recommendations_state")
             .select("*")
             .eq("user_id", user_id)
             .execute()
+            .data
+            or []
         )
-        rows = getattr(response, "data", None) or []
-        if rows:
-            return rows
-    except Exception:
-        pass
-
-    # Fallback table
-    try:
-        response = (
-            supabase.table("applied_recommendations")
-            .select("*")
-            .eq("user_id", user_id)
-            .execute()
-        )
-        rows = getattr(response, "data", None) or []
-        # Normalize to a common shape
-        normalized = []
-        for row in rows:
-            normalized.append(
-                {
-                    **row,
-                    "recommendation_id": row.get("recommendation_id") or row.get("id"),
-                    "status": row.get("status") or "applied",
-                }
-            )
-        return normalized
     except Exception:
         return []
