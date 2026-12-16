@@ -463,3 +463,166 @@ def test_recommendations_per_channel_high_roi_case():
     assert "Google" in channels
     assert body["summary"]["high_count"] == len(recs)
     assert body["summary"]["estimated_impact"] == "Directional; validate results after rollout."
+
+
+def test_icp_endpoint_uses_selected_market_analysis_and_brand_context(monkeypatch):
+    received = {}
+    profile = {
+        "success": True,
+        "status": "generated",
+        "market": "Chile",
+        "who": {
+            "age_band": "Not present in the supplied dataset",
+            "motivation": "Strategic hypothesis based on the market context.",
+            "occasion": "Not present in the supplied dataset",
+            "evidence": "Based on: Email",
+        },
+        "behaviour": "Profile grounded in the supplied campaign results.",
+        "best_channels": [{"channel": "Email", "why": "Highest supplied ROI."}],
+        "what_not_to_do": ["Avoid discounts.", "Avoid mass ads.", "Avoid mass distribution."],
+    }
+
+    def generate_icp(analysis, market, brand_context):
+        received.update(analysis=analysis, market=market, brand_context=brand_context)
+        return profile
+
+    monkeypatch.setattr(recommendations_route, "generate_icp_profile", generate_icp)
+    analysis = {
+        "kpis": {"total_spend": 100, "total_revenue": 300},
+        "channel_breakdown": [{"channel": "Email", "spend": 100, "revenue": 300}],
+    }
+
+    response = client.post(
+        "/api/recommendations/icp",
+        json={"market": "Chile", "analysis": analysis},
+    )
+
+    assert response.status_code == 200
+    assert response.json() == profile
+    assert received["analysis"] == analysis
+    assert received["market"] == "Chile"
+    assert "Chile" in received["brand_context"]
+    assert "no mass marketing" in received["brand_context"].lower()
+
+
+def test_icp_endpoint_reports_insufficient_data_without_persona(monkeypatch):
+    def no_data(*_args):
+        raise recommender.InsufficientICPDataError()
+
+    monkeypatch.setattr(recommendations_route, "generate_icp_profile", no_data)
+    response = client.post(
+        "/api/recommendations/icp",
+        json={"market": "China", "analysis": {"channel_breakdown": []}},
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "success": True,
+        "status": "insufficient_data",
+        "message": "Insufficient data to define ICP for this market",
+    }
+
+
+def test_icp_llm_profile_is_market_and_evidence_grounded(monkeypatch):
+    output = {
+        "who": {
+            "age_band": "Age is not available in the supplied dataset.",
+            "motivation": "Strategic hypothesis: gifting may matter in this market.",
+            "occasion": "Occasion is not available in the supplied dataset.",
+            "evidence": "Based on: Private Client Email",
+        },
+        "behaviour": "The dataset shows conversions through email; research behaviors are not measured.",
+        "best_channels": [
+            {"channel": "Email", "why": "It generated 18 conversions from $100 spend."}
+        ],
+        "what_not_to_do": [
+            "Avoid discounts.",
+            "Avoid mass advertising.",
+            "Avoid broad distribution.",
+        ],
+    }
+    recorded = {}
+
+    class FakeInteractions:
+        def create(self, *, model, input, response_format):
+            recorded.update(model=model, input=input, response_format=response_format)
+            return SimpleNamespace(output_text=json.dumps(output))
+
+    class FakeClient:
+        interactions = FakeInteractions()
+
+    monkeypatch.setattr(recommender, "_get_client", lambda: FakeClient())
+    analysis = {
+        "kpis": {"total_spend": 100, "total_revenue": 300},
+        "channel_breakdown": [
+            {"channel": "Email", "spend": 100, "revenue": 300, "conversions": 18}
+        ],
+        "top_campaigns": [
+            {"campaign": "Private Client Email", "channel": "Email", "roi": 200}
+        ],
+    }
+
+    profile = recommender.generate_icp_profile(
+        analysis,
+        market="China",
+        brand_context="China: selective fragrance gifting. No discounts or mass marketing.",
+    )
+
+    assert profile["status"] == "generated"
+    assert profile["market"] == "China"
+    assert profile["who"]["age_band"].startswith("Not available in supplied dataset")
+    assert profile["who"]["motivation"].startswith("Strategic hypothesis")
+    assert profile["best_channels"][0]["channel"] == "Email"
+    assert "not measured" in profile["behaviour"].lower()
+    assert "China" in recorded["input"]
+    assert "Private Client Email" in recorded["input"]
+    assert "Never invent customer demographics" in recorded["input"]
+    assert recorded["response_format"]["schema"] == recommender.ICP_RESPONSE_SCHEMA
+
+
+def test_icp_llm_rejects_an_unobserved_channel(monkeypatch):
+    invalid_output = {
+        "who": {
+            "age_band": "Not in data",
+            "motivation": "Not in data",
+            "occasion": "Not in data",
+            "evidence": "Based on: Email",
+        },
+        "behaviour": "Not measured in supplied data.",
+        "best_channels": [{"channel": "TikTok", "why": "Invented channel."}],
+        "what_not_to_do": ["Avoid discounts.", "Avoid mass ads.", "Avoid broad distribution."],
+    }
+
+    class FakeInteractions:
+        def create(self, *, model, input, response_format):
+            return SimpleNamespace(output_text=json.dumps(invalid_output))
+
+    class FakeClient:
+        interactions = FakeInteractions()
+
+    monkeypatch.setattr(recommender, "_get_client", lambda: FakeClient())
+    with pytest.raises(recommender.InvalidRecommendationResponseError):
+        recommender.generate_icp_profile(
+            {"channel_breakdown": [{"channel": "Email", "spend": 100, "revenue": 200}]},
+            market="China",
+            brand_context="Brand context.",
+        )
+
+
+@pytest.mark.parametrize(
+    "analysis",
+    [{}, {"channel_breakdown": [{"channel": "Email"}]}],
+)
+def test_icp_llm_does_not_run_without_channel_metrics(monkeypatch, analysis):
+    monkeypatch.setattr(
+        recommender,
+        "_get_client",
+        lambda: pytest.fail("The LLM must not be called without evidence"),
+    )
+
+    with pytest.raises(recommender.InsufficientICPDataError):
+        recommender.generate_icp_profile(
+            analysis,
+            market="China",
+            brand_context="Brand context.",
+        )

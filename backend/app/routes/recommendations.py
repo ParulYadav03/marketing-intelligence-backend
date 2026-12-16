@@ -19,8 +19,10 @@ from app.services.db import (
 )
 from app.services.insights import calculate_insights
 from app.services.recommender import (
+    InsufficientICPDataError,
     InvalidRecommendationResponseError,
     RecommendationUnavailableError,
+    generate_icp_profile,
     generate_recommendations,
 )
 from app.utils.sample_data import get_sample_data
@@ -39,6 +41,11 @@ class RecommendationStatusRequest(BaseModel):
     analysis_id: str = Field(..., min_length=1)
     status: Literal["approved", "rejected", "later"]
     user_id: str = "demo-user"
+
+
+class ICPRequest(BaseModel):
+    market: str = Field(..., min_length=1)
+    analysis: dict
 
 
 def _error(message: str, status_code: int = 400) -> JSONResponse:
@@ -111,6 +118,38 @@ def load_recommendation_status(
         "analysis_id": analysis_id,
         "statuses": statuses,
     }
+
+
+@router.post("/recommendations/icp")
+async def generate_icp(body: ICPRequest):
+    market = body.market.strip()
+    if not market:
+        return _error("A target market is required.")
+
+    try:
+        return await run_in_threadpool(
+            generate_icp_profile,
+            body.analysis,
+            market,
+            get_brand_context(market),
+        )
+    except InsufficientICPDataError:
+        return {
+            "success": True,
+            "status": "insufficient_data",
+            "message": "Insufficient data to define ICP for this market",
+        }
+    except RecommendationUnavailableError:
+        logger.exception("AI ICP service is unavailable")
+        return _error("AI is unavailable, please try again.", status_code=503)
+    except InvalidRecommendationResponseError:
+        logger.exception("AI returned an invalid ICP response")
+        return _error("AI returned an unusable ICP. Please try again.", status_code=502)
+    except ValueError as exc:
+        return _error(str(exc))
+    except Exception:
+        logger.exception("Failed to generate ICP")
+        return _error("Failed to generate ICP. Please try again.", status_code=500)
 
 
 def _normalize_insights_payload(body: dict) -> dict:

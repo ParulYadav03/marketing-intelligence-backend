@@ -36,6 +36,7 @@ The backend permits the local Vite origin `http://localhost:5173` by default. Se
 
 - `POST /api/analyze`: calculate KPIs, channel breakdown, daily trends, and top campaigns. This metrics calculation is deterministic and does not call Gemini.
 - `POST /api/recommendations`: call Gemini with the calculated metrics and validate its response. This endpoint requires `GEMINI_API_KEY`; provider failures return an error and do not fall back to static recommendations.
+- `POST /api/recommendations/icp`: generate a market-specific, evidence-grounded Ideal Customer Profile from a saved analysis payload. Returns an explicit insufficient-data result when channel performance evidence is unavailable.
 - `GET /api/analyze/sample`: calculate insights for built-in synthetic data.
 - `GET /api/history` and `GET /api/analysis/history`: return both `history` and `analyses` keys with complete saved analysis payloads.
 - `DELETE /api/analyses/{analysis_id}`: delete a saved analysis and its recommendation decisions for the supplied `user_id`. Returns 404 when the analysis is not found and 500 on Supabase failures.

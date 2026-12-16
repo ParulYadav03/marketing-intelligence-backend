@@ -44,6 +44,38 @@ RECOMMENDATION_RESPONSE_SCHEMA = {
     },
     "required": ["recommendations"],
 }
+ICP_RESPONSE_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "who": {
+            "type": "object",
+            "properties": {
+                "age_band": {"type": "string"},
+                "motivation": {"type": "string"},
+                "occasion": {"type": "string"},
+                "evidence": {"type": "string"},
+            },
+            "required": ["age_band", "motivation", "occasion", "evidence"],
+        },
+        "behaviour": {"type": "string"},
+        "best_channels": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "channel": {"type": "string"},
+                    "why": {"type": "string"},
+                },
+                "required": ["channel", "why"],
+            },
+        },
+        "what_not_to_do": {
+            "type": "array",
+            "items": {"type": "string"},
+        },
+    },
+    "required": ["who", "behaviour", "best_channels", "what_not_to_do"],
+}
 
 
 class RecommendationUnavailableError(RuntimeError):
@@ -60,6 +92,137 @@ class UnknownRecommendationChannelError(InvalidRecommendationResponseError):
     def __init__(self, channel: str):
         super().__init__("AI returned an unknown channel")
         self.channel = channel
+
+
+class InsufficientICPDataError(ValueError):
+    """The supplied analysis has no usable marketing performance evidence."""
+
+
+def _build_icp_prompt(
+    context: dict[str, Any],
+    market: str,
+    brand_context: str,
+) -> str:
+    metrics_json = json.dumps(context, ensure_ascii=False, allow_nan=False, indent=2)
+    channels = [row["channel"] for row in context["channels"]]
+    return f"""You are a luxury customer-insight analyst for Maison Allelique.
+
+BRAND AND MARKET CONTEXT:
+{brand_context}
+
+SELECTED MARKET:
+{market}
+
+SUPPLIED ANALYSIS DATA:
+{metrics_json}
+
+Create a concise, market-specific Ideal Customer Profile strictly from the supplied data and brand/market context.
+Return JSON matching this shape:
+{{
+  "who": {{
+    "age_band": "Evidence-backed age range, or explicitly say the dataset has no age data",
+    "motivation": "Evidence-backed motivation, clearly label a strategic hypothesis when not directly measured",
+    "occasion": "Evidence-backed occasion, clearly label a strategic hypothesis when not directly measured",
+    "evidence": "Based on: [exact campaign or channel name present in supplied data]"
+  }},
+  "behaviour": "Evidence-led description of how this audience discovers, evaluates, and purchases",
+  "best_channels": [{{"channel": "exact supplied channel name", "why": "reason grounded in its supplied metrics"}}],
+  "what_not_to_do": ["three specific actions to avoid"]
+}}
+
+Rules:
+- Never invent customer demographics, purchase motivations, occasions, or behaviors. Campaign performance metrics do not prove a customer's age or motivation. If a trait is not present in the supplied customer-level data, say it is not available; any inference must be explicitly labelled a strategic hypothesis, not a fact.
+- Every market-specific observation must relate to the selected market context above. Do not copy generic audience claims from another market.
+- Use only these channel names in best_channels: {json.dumps(channels, ensure_ascii=False)}. Include up to 3 channels, and include at least 2 when the dataset contains 2 or more channels. Choose channels with the strongest supplied results. Do not make up channels.
+- Keep evidence concise and use exactly "Based on: " followed by an exact campaign or channel name from the supplied data.
+- Return exactly three luxury-protective what_not_to_do bullets. Never recommend discounts, promotions, coupons, mass advertising, broad untargeted outreach, or mass distribution.
+- Do not invent KPI values, causes, benchmarks, or projected outcomes. State when the data does not support a conclusion.
+"""
+
+
+def _parse_icp_response(
+    response_text: str,
+    channels: list[dict[str, Any]],
+    campaigns: list[dict[str, Any]],
+) -> dict[str, Any]:
+    try:
+        payload = json.loads(response_text)
+    except (TypeError, json.JSONDecodeError) as exc:
+        raise InvalidRecommendationResponseError("AI response was not valid JSON") from exc
+
+    who = payload.get("who") if isinstance(payload, dict) else None
+    if not isinstance(who, dict):
+        raise InvalidRecommendationResponseError("AI ICP response did not contain a valid who block")
+
+    normalized_who = {
+        key: str(who.get(key) or "").strip()
+        for key in ("age_band", "motivation", "occasion", "evidence")
+    }
+    behaviour = str(payload.get("behaviour") or "").strip()
+    raw_channels = payload.get("best_channels")
+    raw_avoid = payload.get("what_not_to_do")
+    if (
+        not all(normalized_who.values())
+        or not behaviour
+        or not isinstance(raw_channels, list)
+        or not isinstance(raw_avoid, list)
+        or len(raw_avoid) != 3
+    ):
+        raise InvalidRecommendationResponseError("AI ICP response is missing required content")
+
+    allowed_channels = {
+        str(row.get("channel") or "").strip().casefold(): str(row.get("channel") or "").strip()
+        for row in channels
+        if str(row.get("channel") or "").strip()
+    }
+    normalized_channels = []
+    for item in raw_channels[:3]:
+        if not isinstance(item, dict):
+            raise InvalidRecommendationResponseError("AI ICP response contains an invalid channel")
+        requested = str(item.get("channel") or "").strip()
+        channel = allowed_channels.get(requested.casefold())
+        why = str(item.get("why") or "").strip()
+        if not channel or not why:
+            raise InvalidRecommendationResponseError("AI ICP response used an unsupported channel")
+        normalized_channels.append({"channel": channel, "why": why})
+    if len(normalized_channels) < min(2, len(allowed_channels)):
+        raise InvalidRecommendationResponseError("AI ICP response did not identify a supported channel")
+
+    source_names = {
+        str(row.get("campaign") or row.get("name") or "").strip().casefold()
+        for row in campaigns
+        if str(row.get("campaign") or row.get("name") or "").strip()
+    }
+    source_names.update(allowed_channels)
+    evidence = normalized_who["evidence"]
+    if not evidence.casefold().startswith("based on: ") or not any(
+        name in evidence.casefold() for name in source_names
+    ):
+        raise InvalidRecommendationResponseError("AI ICP response did not cite a supplied campaign or channel")
+
+    avoid = [str(item).strip() for item in raw_avoid]
+    if any(not item for item in avoid):
+        raise InvalidRecommendationResponseError("AI ICP response contains an empty guardrail")
+
+    return {
+        "who": normalized_who,
+        "behaviour": behaviour,
+        "best_channels": normalized_channels,
+        "what_not_to_do": avoid,
+    }
+
+
+def _has_customer_attribute(insights: Any, aliases: set[str]) -> bool:
+    if isinstance(insights, dict):
+        for key, value in insights.items():
+            normalized_key = "".join(character for character in str(key).casefold() if character.isalnum())
+            if normalized_key in aliases and value is not None and value != "":
+                return True
+            if _has_customer_attribute(value, aliases):
+                return True
+    elif isinstance(insights, list):
+        return any(_has_customer_attribute(item, aliases) for item in insights)
+    return False
 
 
 def _to_float(value: Any, default: float = 0.0) -> float:
@@ -355,3 +518,101 @@ def generate_recommendations(
             )
         )
         return _parse_recommendations(response_text, channel_metrics, channel_names)
+
+
+def generate_icp_profile(
+    insights: dict[str, Any],
+    market: str,
+    brand_context: str,
+) -> dict[str, Any]:
+    """Generate an evidence-grounded, market-specific ICP from an existing analysis."""
+    try:
+        context, _channel_metrics = _build_metrics_context(insights)
+    except ValueError as exc:
+        raise InsufficientICPDataError(
+            "Insufficient data to define ICP for this market"
+        ) from exc
+    metric_names = {
+        "spend",
+        "revenue",
+        "roi",
+        "conversions",
+        "clicks",
+        "total_spend",
+        "total_revenue",
+        "total_conversions",
+        "total_clicks",
+    }
+    channel_rows = _extract_channel_breakdown(insights)
+    kpis = _extract_kpis(insights)
+    has_metric = any(
+        key in row and row.get(key) is not None
+        for row in channel_rows
+        for key in metric_names
+    ) or any(key in kpis and kpis.get(key) is not None for key in metric_names)
+    if not context["channels"] or not has_metric:
+        raise InsufficientICPDataError("Insufficient data to define ICP for this market")
+
+    client = _get_client()
+    try:
+        response = client.interactions.create(
+            model=os.getenv("GEMINI_MODEL") or DEFAULT_GEMINI_MODEL,
+            input=_build_icp_prompt(context, market, brand_context),
+            response_format={
+                "type": "text",
+                "mime_type": "application/json",
+                "schema": ICP_RESPONSE_SCHEMA,
+            },
+        )
+    except Exception as exc:
+        raise RecommendationUnavailableError(
+            "The AI provider could not generate an ICP"
+        ) from exc
+
+    response_text = getattr(response, "output_text", None)
+    if not isinstance(response_text, str) or not response_text.strip():
+        raise InvalidRecommendationResponseError("AI provider returned an empty ICP response")
+
+    profile = _parse_icp_response(
+        response_text,
+        context["channels"],
+        context.get("top_campaigns", []),
+    )
+    who = profile["who"]
+    if not _has_customer_attribute(
+        insights,
+        {"age", "ageband", "agerange", "customerage", "customerageband"},
+    ):
+        who["age_band"] = "Not available in supplied dataset; customer age was not measured."
+    for field, aliases in (
+        (
+            "motivation",
+            {"motivation", "motives", "purchasemotivation", "buyingmotivation"},
+        ),
+        (
+            "occasion",
+            {"occasion", "purchaseoccasion", "buyingoccasion"},
+        ),
+    ):
+        if not _has_customer_attribute(insights, aliases):
+            value = who[field]
+            if not any(term in value.casefold() for term in ("hypothesis", "not available", "not measured")):
+                who[field] = (
+                    f"Strategic hypothesis, not measured in the supplied dataset: {value}"
+                )
+    if not _has_customer_attribute(
+        insights,
+        {"behaviour", "behavior", "purchasebehaviour", "purchasebehavior", "customerjourney"},
+    ):
+        behaviour = profile["behaviour"]
+        if "hypothesis" not in behaviour.casefold() and "not measured" not in behaviour.casefold():
+            profile["behaviour"] = (
+                "Strategic hypothesis based on market context, not directly measured: "
+                f"{behaviour}"
+            )
+    return {
+        "success": True,
+        "status": "generated",
+        "market": market,
+        **profile,
+    }
