@@ -1,12 +1,31 @@
+import json
+import logging
 import os
+from typing import Any
 
 from dotenv import load_dotenv
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
+from starlette.concurrency import run_in_threadpool
 
 load_dotenv()
 
 from app.routes import analyze, export, recommendations, upload
+
+try:
+    from brand_context import BRAND_CONTEXT, BRAND_NAME, get_market_context
+except ImportError:  # pragma: no cover - supports alternate import layouts
+    from app.brand_context import BRAND_CONTEXT, BRAND_NAME, get_market_context  # type: ignore
+
+try:
+    from google import genai
+except ImportError:  # pragma: no cover - surfaced as a service error at runtime
+    genai = None
+
+logger = logging.getLogger(__name__)
+DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 
 app = FastAPI(title="Marketing Intelligence Backend")
 
@@ -36,6 +55,79 @@ app.include_router(upload.router, prefix="/api")
 app.include_router(analyze.router, prefix="/api")
 app.include_router(recommendations.router, prefix="/api")
 app.include_router(export.router, prefix="/api")
+
+
+class AskRequest(BaseModel):
+    question: str = Field(..., min_length=1, description="User question to interpret the analysis")
+    market: str = Field(..., min_length=1, description="Target market (e.g., China, UK (London), Chile, US)")
+    analysis: dict[str, Any] = Field(
+        ...,
+        description="Already-calculated KPIs/analysis (e.g., ROI, CTR, CPC, spend, revenue)",
+    )
+
+
+def _ask_error(message: str, status_code: int = 503) -> JSONResponse:
+    return JSONResponse(status_code=status_code, content={"error": message})
+
+
+def _build_ask_prompt(question: str, market: str, analysis: dict[str, Any]) -> str:
+    market_context = get_market_context(market)
+    analysis_json = json.dumps(analysis, ensure_ascii=False, allow_nan=False, indent=2)
+    return f"""You are a senior marketing strategist for {BRAND_NAME}.
+
+BRAND CONTEXT:
+{BRAND_CONTEXT}
+
+MARKET CONTEXT:
+{market_context}
+
+PRE-CALCULATED ANALYSIS (already computed; do NOT recalculate, do NOT invent new KPIs, do NOT guess missing numbers):
+{analysis_json}
+
+USER QUESTION:
+{question}
+
+INSTRUCTIONS:
+- Interpret the provided analysis only; do not recalculate KPIs or derive new metrics.
+- Base every claim on the supplied analysis values and the selected market context.
+- Give clear, actionable guidance aligned with Maison Allelique's ultra-luxury positioning.
+- Never suggest discounting, promotions, coupons, mass marketing, or volume-driven tactics.
+- If the data is insufficient for a conclusion, say so plainly and state what is missing.
+- Respond with a concise, well-structured answer in plain text.
+"""
+
+
+def _call_gemini_for_answer(prompt: str) -> str:
+    api_key = os.getenv("GEMINI_API_KEY")
+    if not api_key:
+        raise RuntimeError("GEMINI_API_KEY is not configured")
+    if genai is None:
+        raise RuntimeError("The Google Gen AI package is not installed")
+
+    client = genai.Client(api_key=api_key)
+    response = client.interactions.create(
+        model=os.getenv("GEMINI_MODEL") or DEFAULT_GEMINI_MODEL,
+        input=prompt,
+    )
+    answer = getattr(response, "output_text", None)
+    if not isinstance(answer, str) or not answer.strip():
+        raise RuntimeError("AI provider returned an empty response")
+    return answer.strip()
+
+
+@app.post("/api/ask")
+async def ask(payload: AskRequest):
+    try:
+        prompt = _build_ask_prompt(
+            question=payload.question.strip(),
+            market=payload.market.strip(),
+            analysis=payload.analysis,
+        )
+        answer = await run_in_threadpool(_call_gemini_for_answer, prompt)
+        return {"answer": answer}
+    except Exception:
+        logger.exception("AI ask request failed")
+        return _ask_error("AI unavailable, please try again", status_code=503)
 
 
 @app.get("/health")
