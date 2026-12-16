@@ -4,7 +4,12 @@ from fastapi import APIRouter
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
-from app.services.db import get_analysis_history, is_supabase_configured, save_analysis_history
+from app.services.db import (
+    delete_analysis_record,
+    get_analysis_history,
+    is_supabase_configured,
+    save_analysis_history,
+)
 
 router = APIRouter(tags=["history"])
 
@@ -58,3 +63,16 @@ def list_history(user_id: str = "demo-user", limit: int = 50):
         }
     except Exception as exc:
         return _error(f"Failed to fetch analysis history: {str(exc)}", status_code=500)
+
+
+@router.delete("/analyses/{analysis_id}")
+def delete_saved_analysis(analysis_id: str, user_id: str = "demo-user"):
+    result = delete_analysis_record(analysis_id=analysis_id, user_id=user_id)
+    if result.get("not_found"):
+        return _error("Analysis not found.", status_code=404)
+    if not result.get("ok"):
+        return _error(
+            f"Failed to delete analysis from Supabase: {result.get('error', 'unknown database error')}",
+            status_code=500,
+        )
+    return {"success": True}

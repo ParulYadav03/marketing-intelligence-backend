@@ -2,6 +2,7 @@ import logging
 import os
 from datetime import datetime, timezone
 from typing import Any
+from uuid import UUID
 
 try:
     from supabase import create_client
@@ -283,6 +284,69 @@ def get_analysis_history(user_id: str) -> list[dict[str, Any]]:
         return history
     except Exception:
         return []
+
+
+def delete_analysis_record(analysis_id: str, user_id: str = "demo-user") -> dict[str, Any]:
+    """Delete an analysis and its recommendation decisions from Supabase."""
+    try:
+        analysis_id = str(UUID(analysis_id))
+    except (TypeError, ValueError):
+        return {"ok": False, "not_found": True}
+
+    client = _supabase()
+    if client is None:
+        return {
+            "ok": False,
+            "error": "Supabase is not configured for analysis deletion",
+        }
+
+    try:
+        response = (
+            client.table("analyses")
+            .select("id,raw_response")
+            .eq("id", analysis_id)
+            .eq("user_id", user_id)
+            .limit(1)
+            .execute()
+        )
+        rows = getattr(response, "data", None) or []
+        if not rows:
+            return {"ok": False, "not_found": True}
+
+        scopes = {analysis_id}
+        raw_response = rows[0].get("raw_response")
+        sources = [raw_response]
+        if isinstance(raw_response, dict) and isinstance(raw_response.get("analysis"), dict):
+            sources.append(raw_response["analysis"])
+        for source in sources:
+            if isinstance(source, dict):
+                for key in ("client_analysis_id", "analysis_id", "id"):
+                    value = source.get(key)
+                    if value is not None and str(value).strip():
+                        scopes.add(str(value))
+
+        for scope in scopes:
+            (
+                client.table("recommendation_decisions")
+                .delete()
+                .eq("user_id", user_id)
+                .eq("analysis_id", scope)
+                .execute()
+            )
+
+        deleted = (
+            client.table("analyses")
+            .delete()
+            .eq("id", analysis_id)
+            .eq("user_id", user_id)
+            .select("id")
+            .execute()
+        )
+        if not (getattr(deleted, "data", None) or []):
+            return {"ok": False, "not_found": True}
+        return {"ok": True, "deleted": True}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
 
 
 def get_all_analyses(user_id: str = "demo-user") -> list[dict[str, Any]]:

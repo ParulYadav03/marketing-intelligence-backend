@@ -80,6 +80,90 @@ def test_get_analysis_history_returns_full_raw_analysis(monkeypatch):
     assert history[0]["raw_response"]["file_name"] == "campaigns.csv"
 
 
+def test_delete_analysis_record_removes_analysis_and_all_review_decision_scopes(monkeypatch):
+    analysis_id = "10000000-0000-4000-8000-000000000001"
+    client_analysis_id = "client-analysis-1"
+    analyses_query = Mock()
+    decisions_query = Mock()
+    analyses_query.select.return_value.eq.return_value.eq.return_value.limit.return_value.execute.return_value = (
+        SimpleNamespace(
+            data=[
+                {
+                    "id": analysis_id,
+                    "raw_response": {"client_analysis_id": client_analysis_id},
+                }
+            ]
+        )
+    )
+    decisions_query.delete.return_value.eq.return_value.eq.return_value.execute.return_value = (
+        SimpleNamespace(data=[])
+    )
+    analyses_query.delete.return_value.eq.return_value.eq.return_value.select.return_value.execute.return_value = (
+        SimpleNamespace(data=[{"id": analysis_id}])
+    )
+    client = Mock()
+    client.table.side_effect = lambda name: {
+        "analyses": analyses_query,
+        "recommendation_decisions": decisions_query,
+    }[name]
+    monkeypatch.setattr(db, "_supabase", lambda: client)
+
+    result = db.delete_analysis_record(analysis_id, user_id="demo-user")
+
+    assert result == {"ok": True, "deleted": True}
+    deleted_scopes = {
+        call.args[1]
+        for call in decisions_query.delete.return_value.eq.return_value.eq.call_args_list
+        if call.args[0] == "analysis_id"
+    }
+    assert deleted_scopes == {analysis_id, client_analysis_id}
+    analyses_query.delete.assert_called_once_with()
+    assert client.table.call_args_list[-1].args == ("analyses",)
+
+
+def test_delete_analysis_record_returns_not_found_without_deleting(monkeypatch):
+    analyses_query = Mock()
+    analyses_query.select.return_value.eq.return_value.eq.return_value.limit.return_value.execute.return_value = (
+        SimpleNamespace(data=[])
+    )
+    client = Mock()
+    client.table.return_value = analyses_query
+    monkeypatch.setattr(db, "_supabase", lambda: client)
+
+    result = db.delete_analysis_record(
+        "10000000-0000-4000-8000-000000000001",
+        user_id="demo-user",
+    )
+
+    assert result == {"ok": False, "not_found": True}
+    analyses_query.delete.assert_not_called()
+    assert client.table.call_count == 1
+
+
+def test_delete_analysis_record_does_not_claim_success_when_decision_delete_fails(monkeypatch):
+    analysis_id = "10000000-0000-4000-8000-000000000001"
+    analyses_query = Mock()
+    decisions_query = Mock()
+    analyses_query.select.return_value.eq.return_value.eq.return_value.limit.return_value.execute.return_value = (
+        SimpleNamespace(data=[{"id": analysis_id, "raw_response": {}}])
+    )
+    decisions_query.delete.return_value.eq.return_value.eq.return_value.execute.side_effect = (
+        RuntimeError("decision table unavailable")
+    )
+    client = Mock()
+    client.table.side_effect = lambda name: {
+        "analyses": analyses_query,
+        "recommendation_decisions": decisions_query,
+    }[name]
+    monkeypatch.setattr(db, "_supabase", lambda: client)
+
+    result = db.delete_analysis_record(analysis_id, user_id="demo-user")
+
+    assert result["ok"] is False
+    assert "decision table unavailable" in result["error"]
+    analyses_query.delete.assert_not_called()
+
+
 def test_save_and_load_recommendation_decisions(monkeypatch):
     client = Mock()
     query = client.table.return_value
