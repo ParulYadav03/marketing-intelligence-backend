@@ -1,3 +1,4 @@
+import logging
 import os
 from datetime import datetime, timezone
 from typing import Any
@@ -6,6 +7,8 @@ try:
     from supabase import create_client
 except Exception:  # pragma: no cover - optional dependency/runtime
     create_client = None
+
+logger = logging.getLogger(__name__)
 
 _supabase_client = None
 _supabase_initialized = False
@@ -25,14 +28,40 @@ def _get_supabase_client():
 
     url = (os.getenv("SUPABASE_URL") or "").strip()
     key = (os.getenv("SUPABASE_ANON_KEY") or os.getenv("SUPABASE_KEY") or "").strip()
+    key_source = "SUPABASE_ANON_KEY" if (os.getenv("SUPABASE_ANON_KEY") or "").strip() else (
+        "SUPABASE_KEY" if (os.getenv("SUPABASE_KEY") or "").strip() else "none"
+    )
+    url_prefix = (url[:20] + "...") if url else ""
+    msg = (
+        "Supabase config: "
+        f"SUPABASE_URL present={bool(url)} len={len(url)} prefix={url_prefix}; "
+        f"SUPABASE_ANON_KEY/SUPABASE_KEY present={bool(key)} len={len(key)} source={key_source}; "
+        f"supabase_package={create_client is not None}"
+    )
+    logger.info(msg)
+    print(msg, flush=True)
+
     if not url or not key or create_client is None:
+        if create_client is None:
+            err = "Supabase client unavailable: supabase package not installed/importable"
+            logger.error(err)
+            print(err, flush=True)
+        elif not url or not key:
+            err = "Supabase client not configured: missing SUPABASE_URL and/or SUPABASE_ANON_KEY"
+            logger.warning(err)
+            print(err, flush=True)
         _supabase_initialized = True
         _supabase_client = None
         return None
 
     try:
         _supabase_client = create_client(url, key)
-    except Exception:
+        ok = "Supabase client initialized successfully (shared client)"
+        logger.info(ok)
+        print(ok, flush=True)
+    except Exception as exc:
+        logger.exception("Supabase create_client() failed")
+        print(f"Supabase create_client() failed: {type(exc).__name__}: {exc}", flush=True)
         _supabase_client = None
     _supabase_initialized = True
     return _supabase_client
