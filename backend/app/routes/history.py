@@ -1,0 +1,57 @@
+﻿from typing import Any
+
+from fastapi import APIRouter
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
+
+from app.services.db import get_analyses_history, is_supabase_configured, save_analysis_history
+
+router = APIRouter(tags=["history"])
+
+
+class HistorySaveRequest(BaseModel):
+    market: str | None = Field(default=None, description="Market for the analysis (e.g., China, UK (London), Chile, US)")
+    file_name: str | None = Field(default=None, description="Source file name")
+    kpis: dict[str, Any] | None = Field(default=None, description="Calculated KPI values")
+    recommendations: list[dict[str, Any]] | dict[str, Any] | None = Field(
+        default=None,
+        description="Recommendations associated with the analysis",
+    )
+
+
+def _error(message: str, status_code: int = 400) -> JSONResponse:
+    return JSONResponse(status_code=status_code, content={"error": message})
+
+
+@router.post("/history/save")
+def save_history(body: HistorySaveRequest):
+    try:
+        result = save_analysis_history(
+            market=body.market,
+            file_name=body.file_name,
+            kpis=body.kpis,
+            recommendations=body.recommendations,
+        )
+        return {
+            "success": result.get("ok", False),
+            "saved": result.get("ok", False),
+            "configured": is_supabase_configured(),
+            "item": result.get("data"),
+            **({"error": result["error"]} if result.get("error") else {}),
+        }
+    except Exception as exc:
+        return _error(f"Failed to save analysis history: {str(exc)}", status_code=500)
+
+
+@router.get("/history")
+def list_history(limit: int = 50):
+    try:
+        safe_limit = max(1, min(limit, 200))
+        items, configured = get_analyses_history(limit=safe_limit)
+        return {
+            "success": True,
+            "configured": configured,
+            "items": items,
+        }
+    except Exception as exc:
+        return _error(f"Failed to fetch analysis history: {str(exc)}", status_code=500)

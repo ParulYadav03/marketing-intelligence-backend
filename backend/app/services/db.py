@@ -213,3 +213,47 @@ def get_recommendation_states(user_id: str = "demo-user") -> list[dict[str, Any]
         )
     except Exception:
         return []
+
+
+def save_analysis_history(
+    market: str | None,
+    file_name: str | None,
+    kpis: dict[str, Any] | None,
+    recommendations: list[dict[str, Any]] | dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Insert a row into the analyses_history table."""
+    payload: dict[str, Any] = {
+        "market": market,
+        "file_name": file_name,
+        "kpis": kpis,
+        "recommendations": recommendations,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+    if supabase is None:
+        return {"ok": False, "saved_to": "memory", "data": payload}
+
+    try:
+        response = supabase.table("analyses_history").insert(payload).execute()
+        rows = getattr(response, "data", None) or []
+        return {"ok": True, "saved_to": "supabase", "data": rows[0] if rows else payload}
+    except Exception as exc:
+        return {"ok": False, "saved_to": "memory", "error": str(exc), "data": payload}
+
+
+def get_analyses_history(limit: int = 50) -> tuple[list[dict[str, Any]], bool]:
+    """Fetch analysis history rows (newest first) and whether Supabase responded."""
+    if supabase is None:
+        return [], False
+
+    try:
+        response = (
+            supabase.table("analyses_history")
+            .select("*")
+            .order("created_at", desc=True)
+            .limit(limit)
+            .execute()
+        )
+        rows = getattr(response, "data", None) or []
+        return rows, True
+    except Exception:
+        return [], False

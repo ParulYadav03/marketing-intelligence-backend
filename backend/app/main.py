@@ -12,7 +12,7 @@ from starlette.concurrency import run_in_threadpool
 
 load_dotenv()
 
-from app.routes import analyze, export, recommendations, upload
+from app.routes import analyze, export, history, recommendations, upload
 
 try:
     from brand_context import BRAND_CONTEXT, BRAND_NAME, get_market_context
@@ -55,6 +55,7 @@ app.include_router(upload.router, prefix="/api")
 app.include_router(analyze.router, prefix="/api")
 app.include_router(recommendations.router, prefix="/api")
 app.include_router(export.router, prefix="/api")
+app.include_router(history.router, prefix="/api")
 
 
 class AskRequest(BaseModel):

@@ -98,16 +98,28 @@ BEGIN
 END
 $$;
 
+CREATE TABLE IF NOT EXISTS public.analyses_history (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    market TEXT,
+    file_name TEXT,
+    kpis JSONB,
+    recommendations JSONB,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
 CREATE INDEX IF NOT EXISTS idx_uploaded_files_user_created_at
     ON public.uploaded_files (user_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_analyses_user_created_at
     ON public.analyses (user_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_recommendations_state_user
     ON public.recommendations_state (user_id, recommendation_id);
+CREATE INDEX IF NOT EXISTS idx_analyses_history_created_at
+    ON public.analyses_history (created_at DESC);
 
 ALTER TABLE public.uploaded_files ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.analyses ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.recommendations_state ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.analyses_history ENABLE ROW LEVEL SECURITY;
 
 DROP POLICY IF EXISTS "anon_select_uploaded_files" ON public.uploaded_files;
 DROP POLICY IF EXISTS "anon_insert_uploaded_files" ON public.uploaded_files;
@@ -121,6 +133,10 @@ DROP POLICY IF EXISTS "anon_select_recommendations_state" ON public.recommendati
 DROP POLICY IF EXISTS "anon_insert_recommendations_state" ON public.recommendations_state;
 DROP POLICY IF EXISTS "anon_update_recommendations_state" ON public.recommendations_state;
 DROP POLICY IF EXISTS "anon_delete_recommendations_state" ON public.recommendations_state;
+DROP POLICY IF EXISTS "anon_select_analyses_history" ON public.analyses_history;
+DROP POLICY IF EXISTS "anon_insert_analyses_history" ON public.analyses_history;
+DROP POLICY IF EXISTS "anon_update_analyses_history" ON public.analyses_history;
+DROP POLICY IF EXISTS "anon_delete_analyses_history" ON public.analyses_history;
 
 CREATE POLICY "anon_select_uploaded_files" ON public.uploaded_files FOR SELECT TO anon USING (true);
 CREATE POLICY "anon_insert_uploaded_files" ON public.uploaded_files FOR INSERT TO anon WITH CHECK (true);
@@ -134,3 +150,7 @@ CREATE POLICY "anon_select_recommendations_state" ON public.recommendations_stat
 CREATE POLICY "anon_insert_recommendations_state" ON public.recommendations_state FOR INSERT TO anon WITH CHECK (true);
 CREATE POLICY "anon_update_recommendations_state" ON public.recommendations_state FOR UPDATE TO anon USING (true) WITH CHECK (true);
 CREATE POLICY "anon_delete_recommendations_state" ON public.recommendations_state FOR DELETE TO anon USING (true);
+CREATE POLICY "anon_select_analyses_history" ON public.analyses_history FOR SELECT TO anon USING (true);
+CREATE POLICY "anon_insert_analyses_history" ON public.analyses_history FOR INSERT TO anon WITH CHECK (true);
+CREATE POLICY "anon_update_analyses_history" ON public.analyses_history FOR UPDATE TO anon USING (true) WITH CHECK (true);
+CREATE POLICY "anon_delete_analyses_history" ON public.analyses_history FOR DELETE TO anon USING (true);
