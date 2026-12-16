@@ -1,7 +1,7 @@
 import json
 import logging
 import os
-from typing import Any
+from typing import Any, Optional
 
 from dotenv import load_dotenv
 from fastapi import FastAPI
@@ -61,10 +61,8 @@ app.include_router(history.router, prefix="/api")
 class AskRequest(BaseModel):
     question: str = Field(..., min_length=1, description="User question to interpret the analysis")
     market: str = Field(..., min_length=1, description="Target market (e.g., China, UK (London), Chile, US)")
-    analysis: dict[str, Any] = Field(
-        ...,
-        description="Already-calculated KPIs/analysis (e.g., ROI, CTR, CPC, spend, revenue)",
-    )
+    analysis: Optional[dict[str, Any]] = None
+    context: Optional[dict[str, Any]] = None
 
 
 def _ask_error(message: str, status_code: int = 503) -> JSONResponse:
@@ -119,10 +117,11 @@ def _call_gemini_for_answer(prompt: str) -> str:
 @app.post("/api/ask")
 async def ask(payload: AskRequest):
     try:
+        analysis = payload.analysis or payload.context or {}
         prompt = _build_ask_prompt(
             question=payload.question.strip(),
             market=payload.market.strip(),
-            analysis=payload.analysis,
+            analysis=analysis,
         )
         answer = await run_in_threadpool(_call_gemini_for_answer, prompt)
         return {"answer": answer}
