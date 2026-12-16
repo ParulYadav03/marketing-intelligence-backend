@@ -577,6 +577,9 @@ def test_icp_llm_profile_is_market_and_evidence_grounded(monkeypatch):
     assert "China" in recorded["input"]
     assert "Private Client Email" in recorded["input"]
     assert "Never invent customer demographics" in recorded["input"]
+    assert "maximum 6 words" in recorded["input"]
+    assert "maximum 12 words" in recorded["input"]
+    assert "one metric only" in recorded["input"]
     assert recorded["response_format"]["schema"] == recommender.ICP_RESPONSE_SCHEMA
 
 

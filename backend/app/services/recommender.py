@@ -116,26 +116,28 @@ SELECTED MARKET:
 SUPPLIED ANALYSIS DATA:
 {metrics_json}
 
-Create a concise, market-specific Ideal Customer Profile strictly from the supplied data and brand/market context.
+Create a concise, market-specific Ideal Customer Profile using the supplied analysis and brand/market context.
 Return JSON matching this shape:
 {{
   "who": {{
-    "age_band": "Evidence-backed age range, or explicitly say the dataset has no age data",
-    "motivation": "Evidence-backed motivation, clearly label a strategic hypothesis when not directly measured",
-    "occasion": "Evidence-backed occasion, clearly label a strategic hypothesis when not directly measured",
+    "age_band": "Core audience/age-band label, maximum 6 words; if unavailable, say Age not measured",
+    "motivation": "Up to 3 evidence-backed tags, 1-2 words each, separated by |; otherwise Not measured",
+    "occasion": "One or two evidence-backed words; otherwise Not measured",
     "evidence": "Based on: [exact campaign or channel name present in supplied data]"
   }},
-  "behaviour": "Evidence-led description of how this audience discovers, evaluates, and purchases",
-  "best_channels": [{{"channel": "exact supplied channel name", "why": "reason grounded in its supplied metrics"}}],
-  "what_not_to_do": ["three specific actions to avoid"]
+  "behaviour": "One line, maximum 12 words, using observed behavior only",
+  "best_channels": [{{"channel": "exact supplied channel name", "why": "one compact metric fragment, maximum 6 words"}}],
+  "what_not_to_do": ["three luxury-protective bullets, maximum 8 words each"]
 }}
 
 Rules:
-- Never invent customer demographics, purchase motivations, occasions, or behaviors. Campaign performance metrics do not prove a customer's age or motivation. If a trait is not present in the supplied customer-level data, say it is not available; any inference must be explicitly labelled a strategic hypothesis, not a fact.
+- Never invent customer demographics, motivations, occasions, or behaviors. Do not write strategic hypotheses or explanatory stories. Use "Not measured" when customer-level evidence is absent.
+- When behavioral data is absent, use only: "Based on top channels (behaviour not measured): [exact supplied channel names]". Do not add a narrative.
 - Every market-specific observation must relate to the selected market context above. Do not copy generic audience claims from another market.
 - Use only these channel names in best_channels: {json.dumps(channels, ensure_ascii=False)}. Include up to 3 channels, and include at least 2 when the dataset contains 2 or more channels. Choose channels with the strongest supplied results. Do not make up channels.
+- For each channel, give one metric only (ROI, revenue, or conversions); no full sentences, causal claims, or audience claims.
 - Keep evidence concise and use exactly "Based on: " followed by an exact campaign or channel name from the supplied data.
-- Return exactly three luxury-protective what_not_to_do bullets. Never recommend discounts, promotions, coupons, mass advertising, broad untargeted outreach, or mass distribution.
+- Return exactly three luxury-protective what_not_to_do bullets, each no longer than 8 words. Never recommend discounts, promotions, coupons, mass advertising, broad untargeted outreach, or mass distribution.
 - Do not invent KPI values, causes, benchmarks, or projected outcomes. State when the data does not support a conclusion.
 """
 
