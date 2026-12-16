@@ -81,7 +81,7 @@ def test_get_analysis_history_returns_full_raw_analysis(monkeypatch):
 
 
 def test_delete_analysis_record_removes_analysis_and_all_review_decision_scopes(monkeypatch):
-    analysis_id = "10000000-0000-4000-8000-000000000001"
+    analysis_id = "20"
     client_analysis_id = "client-analysis-1"
     analyses_query = Mock()
     decisions_query = Mock()

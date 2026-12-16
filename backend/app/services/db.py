@@ -2,7 +2,6 @@ import logging
 import os
 from datetime import datetime, timezone
 from typing import Any
-from uuid import UUID
 
 try:
     from supabase import create_client
@@ -288,9 +287,8 @@ def get_analysis_history(user_id: str) -> list[dict[str, Any]]:
 
 def delete_analysis_record(analysis_id: str, user_id: str = "demo-user") -> dict[str, Any]:
     """Delete an analysis and its recommendation decisions from Supabase."""
-    try:
-        analysis_id = str(UUID(analysis_id))
-    except (TypeError, ValueError):
+    analysis_id = str(analysis_id).strip()
+    if not analysis_id:
         return {"ok": False, "not_found": True}
 
     client = _supabase()
