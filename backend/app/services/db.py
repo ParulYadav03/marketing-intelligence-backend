@@ -113,13 +113,17 @@ def save_analysis(
     kpis: dict[str, Any],
     channel_breakdown: list[dict[str, Any]],
     insights: Any,
+    raw_response: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Insert an analysis record using columns from the shared Supabase schema."""
-    raw_response = {
+    full_analysis = {
         "kpis": kpis,
         "channel_breakdown": channel_breakdown,
         "insights": insights,
     }
+    if isinstance(raw_response, dict):
+        full_analysis.update(raw_response)
+    full_analysis.setdefault("file_name", file_name)
     payload = {
         "user_id": user_id,
         "file_name": file_name,
@@ -128,7 +132,7 @@ def save_analysis(
             "channel_breakdown": channel_breakdown,
         },
         "insights": insights,
-        "raw_response": raw_response,
+        "raw_response": full_analysis,
     }
     if supabase is None:
         return {"ok": False, "saved_to": "memory", "data": payload}
@@ -162,19 +166,39 @@ def get_latest_analysis(user_id: str = "demo-user") -> dict[str, Any] | None:
 
 
 def get_analysis_history(user_id: str) -> list[dict[str, Any]]:
-    """Fetch analysis metadata for a user's history."""
+    """Fetch complete saved analyses for a user's history."""
     if supabase is None:
         return []
 
     try:
         response = (
             supabase.table("analyses")
-            .select("id,file_name,created_at")
+            .select("*")
             .eq("user_id", user_id)
             .order("created_at", desc=True)
             .execute()
         )
-        return getattr(response, "data", None) or []
+        rows = getattr(response, "data", None) or []
+        history = []
+        for row in rows:
+            record = dict(row)
+            raw_response = record.get("raw_response")
+            analysis = dict(raw_response) if isinstance(raw_response, dict) else {}
+            summary = record.get("summary")
+            if isinstance(summary, dict):
+                analysis = {**summary, **analysis}
+            insights = record.get("insights")
+            if isinstance(insights, dict):
+                analysis = {**insights, **analysis}
+            elif insights is not None:
+                analysis.setdefault("insights", insights)
+            if record.get("file_name"):
+                analysis.setdefault("file_name", record["file_name"])
+            if record.get("market"):
+                analysis.setdefault("market", record["market"])
+            record["raw_response"] = analysis
+            history.append(record)
+        return history
     except Exception:
         return []
 
@@ -213,6 +237,66 @@ def get_recommendation_states(user_id: str = "demo-user") -> list[dict[str, Any]
         )
     except Exception:
         return []
+
+
+def save_recommendation_decision(
+    analysis_id: str,
+    recommendation_id: str,
+    status: str,
+    user_id: str = "demo-user",
+) -> dict[str, Any]:
+    """Upsert one review decision scoped to its analysis."""
+    if status not in {"approved", "rejected", "later"}:
+        return {"ok": False, "error": "Invalid recommendation status"}
+    if supabase is None:
+        return {"ok": False, "configured": False, "error": "Supabase is not configured"}
+
+    payload = {
+        "user_id": user_id,
+        "analysis_id": analysis_id,
+        "recommendation_id": recommendation_id,
+        "status": status,
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+    }
+    try:
+        response = (
+            supabase.table("recommendation_decisions")
+            .upsert(
+                payload,
+                on_conflict="user_id,analysis_id,recommendation_id",
+            )
+            .execute()
+        )
+        rows = getattr(response, "data", None) or []
+        return {"ok": True, "configured": True, "data": rows[0] if rows else payload}
+    except Exception as exc:
+        return {"ok": False, "configured": True, "error": str(exc)}
+
+
+def get_recommendation_decisions(
+    analysis_id: str,
+    user_id: str = "demo-user",
+) -> tuple[dict[str, str], bool]:
+    """Load saved decisions indexed by recommendation ID."""
+    if supabase is None:
+        return {}, False
+
+    try:
+        response = (
+            supabase.table("recommendation_decisions")
+            .select("recommendation_id,status")
+            .eq("user_id", user_id)
+            .eq("analysis_id", analysis_id)
+            .execute()
+        )
+        rows = getattr(response, "data", None) or []
+        return {
+            str(row["recommendation_id"]): str(row["status"])
+            for row in rows
+            if row.get("recommendation_id") and row.get("status")
+        }, True
+    except Exception:
+        return {}, False
 
 
 def save_analysis_history(

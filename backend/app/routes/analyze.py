@@ -18,6 +18,7 @@ class AnalysisSaveRequest(BaseModel):
     kpis: dict
     channel_breakdown: list[dict]
     insights: object
+    raw_response: dict | None = None
 
 
 def _error(message: str, status_code: int = 400) -> JSONResponse:
@@ -70,6 +71,7 @@ def save_analysis_data(body: AnalysisSaveRequest):
         kpis=body.kpis,
         channel_breakdown=body.channel_breakdown,
         insights=body.insights,
+        raw_response=body.raw_response,
     )
     return {
         "success": result.get("ok", False),
@@ -96,6 +98,7 @@ def analysis_history(user_id: str = "demo-user"):
         "success": True,
         "configured": is_supabase_configured(),
         "history": history,
+        "analyses": history,
     }
 
 

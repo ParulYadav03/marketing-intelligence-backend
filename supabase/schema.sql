@@ -68,6 +68,17 @@ CREATE TABLE IF NOT EXISTS public.recommendations_state (
     UNIQUE (user_id, recommendation_id)
 );
 
+CREATE TABLE IF NOT EXISTS public.recommendation_decisions (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id TEXT NOT NULL DEFAULT 'demo-user',
+    analysis_id TEXT NOT NULL,
+    recommendation_id TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('approved', 'rejected', 'later')),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (user_id, analysis_id, recommendation_id)
+);
+
 DO $$
 BEGIN
     IF to_regclass('public.applied_recommendations') IS NOT NULL THEN
@@ -113,12 +124,15 @@ CREATE INDEX IF NOT EXISTS idx_analyses_user_created_at
     ON public.analyses (user_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_recommendations_state_user
     ON public.recommendations_state (user_id, recommendation_id);
+CREATE INDEX IF NOT EXISTS idx_recommendation_decisions_analysis
+    ON public.recommendation_decisions (user_id, analysis_id);
 CREATE INDEX IF NOT EXISTS idx_analyses_history_created_at
     ON public.analyses_history (created_at DESC);
 
 ALTER TABLE public.uploaded_files ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.analyses ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.recommendations_state ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.recommendation_decisions ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.analyses_history ENABLE ROW LEVEL SECURITY;
 
 DROP POLICY IF EXISTS "anon_select_uploaded_files" ON public.uploaded_files;
@@ -133,6 +147,10 @@ DROP POLICY IF EXISTS "anon_select_recommendations_state" ON public.recommendati
 DROP POLICY IF EXISTS "anon_insert_recommendations_state" ON public.recommendations_state;
 DROP POLICY IF EXISTS "anon_update_recommendations_state" ON public.recommendations_state;
 DROP POLICY IF EXISTS "anon_delete_recommendations_state" ON public.recommendations_state;
+DROP POLICY IF EXISTS "anon_select_recommendation_decisions" ON public.recommendation_decisions;
+DROP POLICY IF EXISTS "anon_insert_recommendation_decisions" ON public.recommendation_decisions;
+DROP POLICY IF EXISTS "anon_update_recommendation_decisions" ON public.recommendation_decisions;
+DROP POLICY IF EXISTS "anon_delete_recommendation_decisions" ON public.recommendation_decisions;
 DROP POLICY IF EXISTS "anon_select_analyses_history" ON public.analyses_history;
 DROP POLICY IF EXISTS "anon_insert_analyses_history" ON public.analyses_history;
 DROP POLICY IF EXISTS "anon_update_analyses_history" ON public.analyses_history;
@@ -150,6 +168,10 @@ CREATE POLICY "anon_select_recommendations_state" ON public.recommendations_stat
 CREATE POLICY "anon_insert_recommendations_state" ON public.recommendations_state FOR INSERT TO anon WITH CHECK (true);
 CREATE POLICY "anon_update_recommendations_state" ON public.recommendations_state FOR UPDATE TO anon USING (true) WITH CHECK (true);
 CREATE POLICY "anon_delete_recommendations_state" ON public.recommendations_state FOR DELETE TO anon USING (true);
+CREATE POLICY "anon_select_recommendation_decisions" ON public.recommendation_decisions FOR SELECT TO anon USING (true);
+CREATE POLICY "anon_insert_recommendation_decisions" ON public.recommendation_decisions FOR INSERT TO anon WITH CHECK (true);
+CREATE POLICY "anon_update_recommendation_decisions" ON public.recommendation_decisions FOR UPDATE TO anon USING (true) WITH CHECK (true);
+CREATE POLICY "anon_delete_recommendation_decisions" ON public.recommendation_decisions FOR DELETE TO anon USING (true);
 CREATE POLICY "anon_select_analyses_history" ON public.analyses_history FOR SELECT TO anon USING (true);
 CREATE POLICY "anon_insert_analyses_history" ON public.analyses_history FOR INSERT TO anon WITH CHECK (true);
 CREATE POLICY "anon_update_analyses_history" ON public.analyses_history FOR UPDATE TO anon USING (true) WITH CHECK (true);

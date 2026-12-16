@@ -97,6 +97,86 @@ def test_recommendations_post_json_returns_200_and_valid_items():
         assert isinstance(rec["reason"], str) and rec["reason"]
 
 
+def test_recommendation_status_endpoints_persist_and_load_all_review_states(monkeypatch):
+    saved = {}
+
+    def save_decision(**kwargs):
+        saved.update(kwargs)
+        return {"ok": True}
+
+    def get_decisions(analysis_id, user_id):
+        assert analysis_id == "analysis-1"
+        assert user_id == "demo-user"
+        return {"rec-1": "approved", "rec-2": "rejected", "rec-3": "later"}, True
+
+    monkeypatch.setattr(recommendations_route, "save_recommendation_decision", save_decision)
+    monkeypatch.setattr(recommendations_route, "get_recommendation_decisions", get_decisions)
+
+    response = client.post(
+        "/api/recommendations/status",
+        json={
+            "analysis_id": "analysis-1",
+            "recommendation_id": "rec-1",
+            "status": "approved",
+        },
+    )
+    loaded = client.get(
+        "/api/recommendations/status",
+        params={"analysis_id": "analysis-1"},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["saved"] is True
+    assert saved == {
+        "analysis_id": "analysis-1",
+        "recommendation_id": "rec-1",
+        "status": "approved",
+        "user_id": "demo-user",
+    }
+    assert loaded.status_code == 200
+    assert loaded.json()["statuses"] == {
+        "rec-1": "approved",
+        "rec-2": "rejected",
+        "rec-3": "later",
+    }
+
+
+def test_recommendation_status_rejects_unknown_decision():
+    response = client.post(
+        "/api/recommendations/status",
+        json={
+            "analysis_id": "analysis-1",
+            "recommendation_id": "rec-1",
+            "status": "pending",
+        },
+    )
+
+    assert response.status_code == 422
+
+
+@pytest.mark.parametrize("status", ["approved", "rejected", "later"])
+def test_recommendation_status_endpoint_accepts_each_review_decision(monkeypatch, status):
+    saved = {}
+
+    def save_decision(**kwargs):
+        saved.update(kwargs)
+        return {"ok": True}
+
+    monkeypatch.setattr(recommendations_route, "save_recommendation_decision", save_decision)
+    response = client.post(
+        "/api/recommendations/status",
+        json={
+            "analysis_id": "analysis-1",
+            "recommendation_id": "rec-1",
+            "status": status,
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.json()["status"] == status
+    assert saved["status"] == status
+
+
 def test_recommendations_sample_returns_200():
     response = client.get("/api/recommendations/sample")
     assert response.status_code == 200

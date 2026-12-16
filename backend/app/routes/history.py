@@ -4,7 +4,7 @@ from fastapi import APIRouter
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
-from app.services.db import get_analyses_history, is_supabase_configured, save_analysis_history
+from app.services.db import get_analysis_history, is_supabase_configured, save_analysis_history
 
 router = APIRouter(tags=["history"])
 
@@ -44,14 +44,17 @@ def save_history(body: HistorySaveRequest):
 
 
 @router.get("/history")
-def list_history(limit: int = 50):
+def list_history(user_id: str = "demo-user", limit: int = 50):
     try:
         safe_limit = max(1, min(limit, 200))
-        items, configured = get_analyses_history(limit=safe_limit)
+        analyses = get_analysis_history(user_id=user_id)[:safe_limit]
+        configured = is_supabase_configured()
         return {
             "success": True,
             "configured": configured,
-            "items": items,
+            "history": analyses,
+            "analyses": analyses,
+            "items": analyses,
         }
     except Exception as exc:
         return _error(f"Failed to fetch analysis history: {str(exc)}", status_code=500)

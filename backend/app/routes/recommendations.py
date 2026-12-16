@@ -1,16 +1,20 @@
 ﻿import logging
+from typing import Literal
 
 import pandas as pd
-from fastapi import APIRouter, File, Request, UploadFile
+from fastapi import APIRouter, File, Query, Request, UploadFile
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
 from app.services.csv_parser import parse_csv
 from app.services.db import (
     delete_applied,
     get_applied_with_status,
+    get_recommendation_decisions,
     is_supabase_configured,
     save_applied,
+    save_recommendation_decision,
 )
 from app.services.insights import calculate_insights
 from app.services.recommender import (
@@ -29,6 +33,13 @@ router = APIRouter(tags=["recommendations"])
 logger = logging.getLogger(__name__)
 
 
+class RecommendationStatusRequest(BaseModel):
+    recommendation_id: str = Field(..., min_length=1)
+    analysis_id: str = Field(..., min_length=1)
+    status: Literal["approved", "rejected", "later"]
+    user_id: str = "demo-user"
+
+
 def _error(message: str, status_code: int = 400) -> JSONResponse:
     return JSONResponse(status_code=status_code, content={"error": message})
 
@@ -43,6 +54,50 @@ def _build_response(recommendations: list[dict]) -> dict:
             "high_count": high_count,
             "estimated_impact": "Directional; validate results after rollout.",
         },
+    }
+
+
+@router.post("/recommendations/status")
+def save_recommendation_status(body: RecommendationStatusRequest):
+    result = save_recommendation_decision(
+        analysis_id=body.analysis_id,
+        recommendation_id=body.recommendation_id,
+        status=body.status,
+        user_id=body.user_id,
+    )
+    if not result.get("ok"):
+        logger.error("Could not save recommendation decision: %s", result.get("error"))
+        return _error(
+            "Could not save recommendation decision. Check the database configuration and schema.",
+            status_code=503,
+        )
+    return {
+        "success": True,
+        "saved": True,
+        "analysis_id": body.analysis_id,
+        "recommendation_id": body.recommendation_id,
+        "status": body.status,
+    }
+
+
+@router.get("/recommendations/status")
+def load_recommendation_status(
+    analysis_id: str = Query(..., min_length=1),
+    user_id: str = "demo-user",
+):
+    statuses, configured = get_recommendation_decisions(
+        analysis_id=analysis_id,
+        user_id=user_id,
+    )
+    if not configured:
+        return _error(
+            "Could not load recommendation decisions. Check the database configuration and schema.",
+            status_code=503,
+        )
+    return {
+        "success": True,
+        "analysis_id": analysis_id,
+        "statuses": statuses,
     }
 
 

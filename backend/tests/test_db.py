@@ -15,6 +15,8 @@ def test_supabase_schema_matches_runtime_tables_and_columns():
     assert "raw_response jsonb" in schema
     assert "create table if not exists public.recommendations_state" in schema
     assert "status text not null check (status in ('applied', 'dismissed'))" in schema
+    assert "create table if not exists public.recommendation_decisions" in schema
+    assert "status in ('approved', 'rejected', 'later')" in schema
     assert "from public.applied_recommendations" in schema
     assert "where summary is null" in schema
     assert "create table if not exists public.applied_recommendations" not in schema
@@ -45,6 +47,72 @@ def test_save_analysis_uses_columns_from_shared_schema(monkeypatch):
         "insights_text": ["Search performed well"]
     }
     assert result["ok"] is True
+
+
+def test_get_analysis_history_returns_full_raw_analysis(monkeypatch):
+    raw_response = {
+        "kpis": {"total_revenue": 500},
+        "channel_breakdown": [{"channel": "Search", "revenue": 500}],
+        "top_campaigns": [{"campaign": "Spring"}],
+    }
+    client = Mock()
+    query = client.table.return_value
+    query.select.return_value.eq.return_value.order.return_value.execute.return_value = (
+        SimpleNamespace(
+            data=[
+                {
+                    "id": "analysis-1",
+                    "file_name": "campaigns.csv",
+                    "raw_response": raw_response,
+                }
+            ]
+        )
+    )
+    monkeypatch.setattr(db, "supabase", client)
+
+    history = db.get_analysis_history("demo-user")
+
+    assert client.table.call_args.args == ("analyses",)
+    assert query.select.call_args.args == ("*",)
+    assert history[0]["raw_response"]["kpis"] == raw_response["kpis"]
+    assert history[0]["raw_response"]["channel_breakdown"] == raw_response["channel_breakdown"]
+    assert history[0]["raw_response"]["top_campaigns"] == [{"campaign": "Spring"}]
+    assert history[0]["raw_response"]["file_name"] == "campaigns.csv"
+
+
+def test_save_and_load_recommendation_decisions(monkeypatch):
+    client = Mock()
+    query = client.table.return_value
+    query.upsert.return_value.execute.return_value = SimpleNamespace(data=[])
+    query.select.return_value.eq.return_value.eq.return_value.execute.return_value = (
+        SimpleNamespace(
+            data=[
+                {"recommendation_id": "rec-1", "status": "approved"},
+                {"recommendation_id": "rec-2", "status": "later"},
+            ]
+        )
+    )
+    monkeypatch.setattr(db, "supabase", client)
+
+    saved = db.save_recommendation_decision(
+        analysis_id="analysis-1",
+        recommendation_id="rec-1",
+        status="approved",
+        user_id="demo-user",
+    )
+    statuses, configured = db.get_recommendation_decisions(
+        analysis_id="analysis-1",
+        user_id="demo-user",
+    )
+
+    assert saved["ok"] is True
+    assert client.table.call_args.args == ("recommendation_decisions",)
+    assert query.upsert.call_args.kwargs == {
+        "on_conflict": "user_id,analysis_id,recommendation_id"
+    }
+    assert query.upsert.call_args.args[0]["analysis_id"] == "analysis-1"
+    assert configured is True
+    assert statuses == {"rec-1": "approved", "rec-2": "later"}
 
 
 def test_save_applied_uses_recommendations_state_schema(monkeypatch):

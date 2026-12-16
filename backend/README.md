@@ -20,7 +20,7 @@ Copy-Item .env.example .env
 
 Edit `.env` and set `GEMINI_API_KEY`. `GEMINI_MODEL` is optional and defaults to `gemini-3.5-flash-lite`. Never commit `.env` or expose the key in frontend code.
 
-To enable Supabase-backed records, also set `SUPABASE_URL` and `SUPABASE_ANON_KEY`. Without them, the API can still analyze CSV/JSON input and generate recommendations, but Supabase-backed persistence endpoints are unavailable. The frontend's current Apply/Reject review choices remain session-only and are not saved through these endpoints. `SUPABASE_DB_URL` is only used by the optional Supabase setup script.
+To enable Supabase-backed records, also set `SUPABASE_URL` and `SUPABASE_ANON_KEY`. Without them, the API can still analyze CSV/JSON input and generate recommendations, but Supabase-backed persistence endpoints are unavailable. Apply the SQL in `supabase/schema.sql` to create the analysis and `recommendation_decisions` tables before using persistent history or review decisions. `SUPABASE_DB_URL` is only used by the optional Supabase setup script.
 
 Start the API:
 
@@ -37,6 +37,8 @@ The backend permits the local Vite origin `http://localhost:5173` by default. Se
 - `POST /api/analyze`: calculate KPIs, channel breakdown, daily trends, and top campaigns. This metrics calculation is deterministic and does not call Gemini.
 - `POST /api/recommendations`: call Gemini with the calculated metrics and validate its response. This endpoint requires `GEMINI_API_KEY`; provider failures return an error and do not fall back to static recommendations.
 - `GET /api/analyze/sample`: calculate insights for built-in synthetic data.
+- `GET /api/history` and `GET /api/analysis/history`: return both `history` and `analyses` keys with complete saved analysis payloads.
+- `POST /api/recommendations/status` and `GET /api/recommendations/status`: persist and load `approved`, `rejected`, and `later` decisions by analysis and recommendation.
 - `GET /health`: health check.
 
 CSV input must contain `date,campaign,channel,spend,revenue,clicks,conversions,impressions`. Numeric metric cells must be present, finite, and non-negative; zero is allowed. Blank, non-numeric, infinite, and negative values return a validation error identifying the column and CSV row. JSON analysis requests use the same numeric validation.
