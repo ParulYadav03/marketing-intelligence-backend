@@ -281,22 +281,19 @@ def get_recommendation_decisions(
     if supabase is None:
         return {}, False
 
-    try:
-        response = (
-            supabase.table("recommendation_decisions")
-            .select("recommendation_id,status")
-            .eq("user_id", user_id)
-            .eq("analysis_id", analysis_id)
-            .execute()
-        )
-        rows = getattr(response, "data", None) or []
-        return {
-            str(row["recommendation_id"]): str(row["status"])
-            for row in rows
-            if row.get("recommendation_id") and row.get("status")
-        }, True
-    except Exception:
-        return {}, False
+    response = (
+        supabase.table("recommendation_decisions")
+        .select("recommendation_id,status")
+        .eq("user_id", user_id)
+        .eq("analysis_id", analysis_id)
+        .execute()
+    )
+    rows = getattr(response, "data", None) or []
+    return {
+        str(row["recommendation_id"]): str(row["status"])
+        for row in rows
+        if row.get("recommendation_id") and row.get("status")
+    }, True
 
 
 def save_analysis_history(

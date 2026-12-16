@@ -1,6 +1,8 @@
 ﻿import json
+import logging
 from types import SimpleNamespace
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
@@ -139,6 +141,54 @@ def test_recommendation_status_endpoints_persist_and_load_all_review_states(monk
         "rec-2": "rejected",
         "rec-3": "later",
     }
+
+
+def test_recommendation_status_returns_empty_statuses_when_no_decisions(monkeypatch):
+    monkeypatch.setattr(
+        recommendations_route,
+        "get_recommendation_decisions",
+        lambda analysis_id, user_id: ({}, True),
+    )
+
+    response = client.get(
+        "/api/recommendations/status",
+        params={"analysis_id": "analysis-with-no-decisions"},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["statuses"] == {}
+
+
+def test_recommendation_status_logs_query_exception_and_returns_500(monkeypatch, caplog):
+    def fail_query(**_kwargs):
+        raise RuntimeError("recommendation_decisions table is unavailable")
+
+    monkeypatch.setattr(recommendations_route, "get_recommendation_decisions", fail_query)
+
+    with caplog.at_level(logging.ERROR, logger=recommendations_route.__name__):
+        response = client.get(
+            "/api/recommendations/status",
+            params={"analysis_id": "analysis-1"},
+        )
+
+    assert response.status_code == 500
+    assert "recommendation_decisions table is unavailable" in caplog.text
+
+
+def test_recommendation_status_returns_503_for_connection_failure(monkeypatch, caplog):
+    def fail_connection(**_kwargs):
+        raise httpx.ConnectError("connection refused")
+
+    monkeypatch.setattr(recommendations_route, "get_recommendation_decisions", fail_connection)
+
+    with caplog.at_level(logging.ERROR, logger=recommendations_route.__name__):
+        response = client.get(
+            "/api/recommendations/status",
+            params={"analysis_id": "analysis-1"},
+        )
+
+    assert response.status_code == 503
+    assert "connection refused" in caplog.text
 
 
 def test_recommendation_status_rejects_unknown_decision():

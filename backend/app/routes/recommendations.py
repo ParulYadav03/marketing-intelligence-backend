@@ -1,6 +1,7 @@
 ﻿import logging
 from typing import Literal
 
+import httpx
 import pandas as pd
 from fastapi import APIRouter, File, Query, Request, UploadFile
 from fastapi.responses import JSONResponse
@@ -85,14 +86,25 @@ def load_recommendation_status(
     analysis_id: str = Query(..., min_length=1),
     user_id: str = "demo-user",
 ):
-    statuses, configured = get_recommendation_decisions(
-        analysis_id=analysis_id,
-        user_id=user_id,
-    )
+    try:
+        statuses, configured = get_recommendation_decisions(
+            analysis_id=analysis_id,
+            user_id=user_id,
+        )
+    except httpx.TransportError:
+        logger.exception("Database connection failed while loading recommendation decisions")
+        return _error(
+            "Could not load recommendation decisions because the database connection failed.",
+            status_code=503,
+        )
+    except Exception:
+        logger.exception("Failed to query recommendation decisions")
+        return _error("Failed to load recommendation decisions.", status_code=500)
+
     if not configured:
         return _error(
-            "Could not load recommendation decisions. Check the database configuration and schema.",
-            status_code=503,
+            "Could not load recommendation decisions because the database client is not configured.",
+            status_code=500,
         )
     return {
         "success": True,
