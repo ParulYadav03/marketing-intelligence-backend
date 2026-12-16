@@ -1,7 +1,7 @@
 import json
 import logging
 import os
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 from dotenv import load_dotenv
 from fastapi import FastAPI
@@ -58,20 +58,47 @@ app.include_router(export.router, prefix="/api")
 app.include_router(history.router, prefix="/api")
 
 
+class AskHistoryMessage(BaseModel):
+    role: Literal["user", "assistant"]
+    content: str = Field(..., min_length=1)
+
+
 class AskRequest(BaseModel):
     question: str = Field(..., min_length=1, description="User question to interpret the analysis")
     market: str = Field(..., min_length=1, description="Target market (e.g., China, UK (London), Chile, US)")
     analysis: Optional[dict[str, Any]] = None
     context: Optional[dict[str, Any]] = None
+    history: Optional[list[AskHistoryMessage]] = Field(default_factory=list)
+    compare_data: Optional[dict[str, Any]] = None
 
 
 def _ask_error(message: str, status_code: int = 503) -> JSONResponse:
     return JSONResponse(status_code=status_code, content={"error": message})
 
 
-def _build_ask_prompt(question: str, market: str, analysis: dict[str, Any]) -> str:
+def _build_ask_prompt(
+    question: str,
+    market: str,
+    analysis: dict[str, Any],
+    history: list[AskHistoryMessage] | None = None,
+    compare_data: Optional[dict[str, Any]] = None,
+) -> str:
     market_context = get_market_context(market)
     analysis_json = json.dumps(analysis, ensure_ascii=False, allow_nan=False, indent=2)
+    history_json = json.dumps(
+        [
+            {"role": message.role, "content": message.content}
+            for message in (history or [])[-6:]
+        ],
+        ensure_ascii=False,
+        allow_nan=False,
+        indent=2,
+    )
+    compare_data_json = (
+        json.dumps(compare_data, ensure_ascii=False, allow_nan=False, indent=2)
+        if compare_data
+        else "Not provided."
+    )
     return f"""You are a senior marketing strategist for {BRAND_NAME}.
 
 BRAND CONTEXT:
@@ -83,12 +110,20 @@ MARKET CONTEXT:
 PRE-CALCULATED ANALYSIS (already computed; do NOT recalculate, do NOT invent new KPIs, do NOT guess missing numbers):
 {analysis_json}
 
+CONVERSATION HISTORY (up to the last 6 messages; use it to resolve follow-up references):
+{history_json}
+
+Previous Market Analysis (optional; use only when the user asks for a cross-market comparison):
+{compare_data_json}
+
 USER QUESTION:
 {question}
 
 INSTRUCTIONS:
 - Interpret the provided analysis only; do not recalculate KPIs or derive new metrics.
-- Base every claim on the supplied analysis values and the selected market context.
+- Use conversation history to understand references in the current question, but verify claims against the supplied analysis.
+- Treat the current analysis as belonging to the selected market. Use previous market analysis only for explicit cross-market comparisons.
+- Base every claim on supplied analysis values and the selected market context.
 - Give clear, actionable guidance aligned with Maison Allelique's ultra-luxury positioning.
 - Never suggest discounting, promotions, coupons, mass marketing, or volume-driven tactics.
 - If the data is insufficient for a conclusion, say so plainly and state what is missing.
@@ -122,6 +157,8 @@ async def ask(payload: AskRequest):
             question=payload.question.strip(),
             market=payload.market.strip(),
             analysis=analysis,
+            history=payload.history,
+            compare_data=payload.compare_data,
         )
         answer = await run_in_threadpool(_call_gemini_for_answer, prompt)
         return {"answer": answer}
