@@ -7,23 +7,51 @@ try:
 except Exception:  # pragma: no cover - optional dependency/runtime
     create_client = None
 
+_supabase_client = None
+_supabase_initialized = False
+
 
 def _get_supabase_client():
-    url = os.getenv("SUPABASE_URL")
-    key = os.getenv("SUPABASE_ANON_KEY")
+    """
+    Return the shared Supabase client.
+
+    Uses existing env vars only:
+    - SUPABASE_URL
+    - SUPABASE_ANON_KEY (preferred) / SUPABASE_KEY (fallback alias)
+    """
+    global _supabase_client, _supabase_initialized
+    if _supabase_initialized:
+        return _supabase_client
+
+    url = (os.getenv("SUPABASE_URL") or "").strip()
+    key = (os.getenv("SUPABASE_ANON_KEY") or os.getenv("SUPABASE_KEY") or "").strip()
     if not url or not key or create_client is None:
+        _supabase_initialized = True
+        _supabase_client = None
         return None
+
     try:
-        return create_client(url, key)
+        _supabase_client = create_client(url, key)
     except Exception:
-        return None
+        _supabase_client = None
+    _supabase_initialized = True
+    return _supabase_client
 
 
+# Shared client used by all DB routes/functions.
 supabase = _get_supabase_client()
 
 
+def _supabase():
+    """Lazy accessor so routes share the same client and env vars."""
+    global supabase
+    if supabase is None:
+        supabase = _get_supabase_client()
+    return supabase
+
+
 def is_supabase_configured() -> bool:
-    return supabase is not None
+    return _supabase() is not None
 
 
 def save_applied(data: dict[str, Any]) -> dict[str, Any]:
@@ -248,8 +276,13 @@ def save_recommendation_decision(
     """Upsert one review decision scoped to its analysis."""
     if status not in {"approved", "rejected", "later"}:
         return {"ok": False, "error": "Invalid recommendation status"}
-    if supabase is None:
-        return {"ok": False, "configured": False, "error": "Supabase is not configured"}
+    client = _supabase()
+    if client is None:
+        return {
+            "ok": False,
+            "configured": False,
+            "error": "Supabase is not configured (expected SUPABASE_URL and SUPABASE_ANON_KEY)",
+        }
 
     payload = {
         "user_id": user_id,
@@ -260,7 +293,7 @@ def save_recommendation_decision(
     }
     try:
         response = (
-            supabase.table("recommendation_decisions")
+            client.table("recommendation_decisions")
             .upsert(
                 payload,
                 on_conflict="user_id,analysis_id,recommendation_id",
@@ -278,11 +311,12 @@ def get_recommendation_decisions(
     user_id: str = "demo-user",
 ) -> tuple[dict[str, str], bool]:
     """Load saved decisions indexed by recommendation ID."""
-    if supabase is None:
+    client = _supabase()
+    if client is None:
         return {}, False
 
     response = (
-        supabase.table("recommendation_decisions")
+        client.table("recommendation_decisions")
         .select("recommendation_id,status")
         .eq("user_id", user_id)
         .eq("analysis_id", analysis_id)

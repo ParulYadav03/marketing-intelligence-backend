@@ -103,8 +103,8 @@ def load_recommendation_status(
 
     if not configured:
         return _error(
-            "Could not load recommendation decisions because the database client is not configured.",
-            status_code=500,
+            "Could not load recommendation decisions: Supabase is not configured (expected SUPABASE_URL and SUPABASE_ANON_KEY).",
+            status_code=503,
         )
     return {
         "success": True,
