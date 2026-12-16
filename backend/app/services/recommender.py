@@ -173,6 +173,8 @@ def _get_client():
 def _recommendation_prompt(
     context: dict[str, Any],
     invalid_channel: str | None = None,
+    market: str | None = None,
+    brand_context: str | None = None,
 ) -> str:
     metrics_json = json.dumps(context, ensure_ascii=False, allow_nan=False)
     allowed_channels = [
@@ -187,7 +189,34 @@ def _recommendation_prompt(
             f"Regenerate the full response using only these allowed channel names: "
             f"{json.dumps(allowed_channels, ensure_ascii=False)}."
         )
-    return f"""You are a marketing analyst. Create actionable recommendations using only the supplied metrics.
+
+    market_label = (market or "Unspecified market").strip() or "Unspecified market"
+    brand_block = (brand_context or "").strip()
+    if not brand_block:
+        brand_block = (
+            "Brand: Maison Allelique. Ultra-luxury niche fragrance house. "
+            "No discounting. No mass marketing. Protect exclusivity, selective distribution, and VIP clienteling."
+        )
+
+    return f"""You are a senior luxury marketing strategist for Maison Allelique.
+
+BRAND CONTEXT (must follow):
+{brand_block}
+- Maison Allelique is an ultra-luxury fragrance house.
+- NEVER suggest discounting, promotions, coupons, price cuts, or mass marketing.
+- Prioritize exclusivity, selective distribution, VIP clienteling, private appointments, and curated experiences.
+
+MARKET:
+{market_label}
+
+MANDATORY RULES:
+- Every recommendation must reference the selected market's specific context/channel realities (from the brand/market context above) and must respect Maison Allelique brand rules.
+- Reference concrete market touchpoints named in the market context when relevant (for example Harrods / UK VIP clienteling for UK London; Xiaohongshu, gifting, Tier-1 for China).
+- Reject/avoid any recommendation that suggests discounts, promotions, coupons, broad mass-media blasts, or mass-market tactics.
+- Use only the supplied metrics for performance evidence; do not recalculate KPIs or invent benchmarks/causes/predicted revenue.
+
+TASK:
+Create actionable recommendations using only the supplied metrics.
 Return a JSON object with one key, "recommendations", containing up to {MAX_RECOMMENDATIONS} recommendations.
 Each item must contain: title, description, priority, channel, impact, effort, action, reason.
 priority, impact, and effort must each be exactly High, Medium, or Low.
@@ -261,13 +290,29 @@ def _parse_recommendations(
     return recommendations
 
 
-def generate_recommendations(insights: dict) -> list[dict[str, Any]]:
+def generate_recommendations(
+    insights: dict,
+    market: str | None = None,
+    brand_context: str | None = None,
+) -> list[dict[str, Any]]:
     """Ask the configured LLM to produce recommendations grounded in analysis metrics."""
     context, channel_metrics = _build_metrics_context(insights)
     channel_names = {
         row["channel"].casefold(): row["channel"]
         for row in context["channels"]
     }
+
+    if brand_context is None:
+        try:
+            from brand_context import get_brand_context
+        except ImportError:  # pragma: no cover
+            try:
+                from app.brand_context import get_brand_context  # type: ignore
+            except ImportError:
+                get_brand_context = None
+        if get_brand_context is not None:
+            brand_context = get_brand_context(market)
+
     client = _get_client()
 
     def request_response(prompt: str) -> str:
@@ -292,10 +337,21 @@ def generate_recommendations(insights: dict) -> list[dict[str, Any]]:
         return response_text
 
     try:
-        response_text = request_response(_recommendation_prompt(context))
+        response_text = request_response(
+            _recommendation_prompt(
+                context,
+                market=market,
+                brand_context=brand_context,
+            )
+        )
         return _parse_recommendations(response_text, channel_metrics, channel_names)
     except UnknownRecommendationChannelError as exc:
         response_text = request_response(
-            _recommendation_prompt(context, invalid_channel=exc.channel)
+            _recommendation_prompt(
+                context,
+                invalid_channel=exc.channel,
+                market=market,
+                brand_context=brand_context,
+            )
         )
         return _parse_recommendations(response_text, channel_metrics, channel_names)

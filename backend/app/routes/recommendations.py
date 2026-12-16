@@ -20,6 +20,11 @@ from app.services.recommender import (
 )
 from app.utils.sample_data import get_sample_data
 
+try:
+    from brand_context import get_brand_context
+except ImportError:  # pragma: no cover - supports alternate import layouts
+    from app.brand_context import get_brand_context  # type: ignore
+
 router = APIRouter(tags=["recommendations"])
 logger = logging.getLogger(__name__)
 
@@ -67,6 +72,7 @@ def _normalize_insights_payload(body: dict) -> dict:
 async def recommendations(request: Request, file: UploadFile | None = File(None)):
     try:
         insights = None
+        market = (request.query_params.get("market") or "").strip() or None
 
         # If a file was uploaded
         if file is not None and file.filename:
@@ -84,6 +90,8 @@ async def recommendations(request: Request, file: UploadFile | None = File(None)
                 body = await request.json()
                 if not isinstance(body, dict):
                     return _error("Invalid JSON body")
+
+                market = (body.get("market") or market or "").strip() or None
 
                 if "insights" in body or "channel_breakdown" in body or "channels" in body:
                     insights = _normalize_insights_payload(body)
@@ -104,7 +112,15 @@ async def recommendations(request: Request, file: UploadFile | None = File(None)
             else:
                 return _error("Provide a CSV file or JSON body with 'data' or 'insights'")
 
-        recs = await run_in_threadpool(generate_recommendations, insights)
+        brand_context = get_brand_context(market)
+        try:
+            recs = await run_in_threadpool(generate_recommendations, insights, market, brand_context)
+        except TypeError as exc:
+            # Backward-compatible with 1-arg generate_recommendations mocks/callers.
+            if "positional argument" in str(exc):
+                recs = await run_in_threadpool(generate_recommendations, insights)
+            else:
+                raise
         return _build_response(recs)
 
     except RecommendationUnavailableError:
