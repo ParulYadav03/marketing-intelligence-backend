@@ -14,28 +14,53 @@ _supabase_client = None
 _supabase_initialized = False
 
 
+def _select_supabase_key() -> tuple[str, str]:
+    """
+    Select a Supabase key from supported env vars.
+
+    Accepts new (sb_secret_/sb_publishable_) and legacy (eyJ...) formats.
+    Prefers secret/server keys for backend use; also accepts a secret key stored
+    in SUPABASE_ANON_KEY (current Render setup).
+    """
+    candidates = [
+        ("SUPABASE_SECRET_KEY", (os.getenv("SUPABASE_SECRET_KEY") or "").strip()),
+        ("SUPABASE_SERVICE_KEY", (os.getenv("SUPABASE_SERVICE_KEY") or "").strip()),
+        ("SUPABASE_SERVICE_ROLE_KEY", (os.getenv("SUPABASE_SERVICE_ROLE_KEY") or "").strip()),
+        ("SUPABASE_ANON_KEY", (os.getenv("SUPABASE_ANON_KEY") or "").strip()),
+        ("SUPABASE_KEY", (os.getenv("SUPABASE_KEY") or "").strip()),
+    ]
+    present = [(name, value) for name, value in candidates if value]
+    if not present:
+        return "", "none"
+
+    # Prefer a server secret key (sb_secret_) when available.
+    for name, value in present:
+        if value.startswith("sb_secret_"):
+            return value, name
+    # Otherwise use the first configured key as-is (sb_publishable_ or legacy eyJ...).
+    return present[0]
+
+
 def _get_supabase_client():
     """
     Return the shared Supabase client.
 
     Uses existing env vars only:
     - SUPABASE_URL
-    - SUPABASE_ANON_KEY (preferred) / SUPABASE_KEY (fallback alias)
+    - key from SUPABASE_SECRET_KEY / SUPABASE_SERVICE_KEY / SUPABASE_SERVICE_ROLE_KEY / SUPABASE_ANON_KEY / SUPABASE_KEY
     """
     global _supabase_client, _supabase_initialized
     if _supabase_initialized:
         return _supabase_client
 
     url = (os.getenv("SUPABASE_URL") or "").strip()
-    key = (os.getenv("SUPABASE_ANON_KEY") or os.getenv("SUPABASE_KEY") or "").strip()
-    key_source = "SUPABASE_ANON_KEY" if (os.getenv("SUPABASE_ANON_KEY") or "").strip() else (
-        "SUPABASE_KEY" if (os.getenv("SUPABASE_KEY") or "").strip() else "none"
-    )
+    key, key_source = _select_supabase_key()
     url_prefix = (url[:20] + "...") if url else ""
+    key_prefix = key[:12] if key else ""
     msg = (
         "Supabase config: "
         f"SUPABASE_URL present={bool(url)} len={len(url)} prefix={url_prefix}; "
-        f"SUPABASE_ANON_KEY/SUPABASE_KEY present={bool(key)} len={len(key)} source={key_source}; "
+        f"key present={bool(key)} len={len(key)} key_prefix={key_prefix} source={key_source}; "
         f"supabase_package={create_client is not None}"
     )
     logger.info(msg)
@@ -47,7 +72,7 @@ def _get_supabase_client():
             logger.error(err)
             print(err, flush=True)
         elif not url or not key:
-            err = "Supabase client not configured: missing SUPABASE_URL and/or SUPABASE_ANON_KEY"
+            err = "Supabase client not configured: missing SUPABASE_URL and/or a Supabase key env var"
             logger.warning(err)
             print(err, flush=True)
         _supabase_initialized = True
@@ -56,7 +81,7 @@ def _get_supabase_client():
 
     try:
         _supabase_client = create_client(url, key)
-        ok = "Supabase client initialized successfully (shared client)"
+        ok = f"Supabase client initialized successfully (shared client, key_source={key_source}, key_prefix={key_prefix})"
         logger.info(ok)
         print(ok, flush=True)
     except Exception as exc:
@@ -310,7 +335,7 @@ def save_recommendation_decision(
         return {
             "ok": False,
             "configured": False,
-            "error": "Supabase is not configured (expected SUPABASE_URL and SUPABASE_ANON_KEY)",
+            "error": "Supabase is not configured (expected SUPABASE_URL and SUPABASE_ANON_KEY/SUPABASE_SECRET_KEY)",
         }
 
     payload = {

@@ -103,7 +103,7 @@ def load_recommendation_status(
 
     if not configured:
         return _error(
-            "Could not load recommendation decisions: Supabase is not configured (expected SUPABASE_URL and SUPABASE_ANON_KEY).",
+            "Could not load recommendation decisions: Supabase is not configured (expected SUPABASE_URL and SUPABASE_ANON_KEY/SUPABASE_SECRET_KEY).",
             status_code=503,
         )
     return {
