@@ -5,6 +5,7 @@ import os
 import re
 import time
 import uuid
+from functools import partial
 from typing import Any, Literal, Optional
 
 from dotenv import load_dotenv
@@ -32,6 +33,8 @@ logger = logging.getLogger(__name__)
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 ASK_PROVIDER_TIMEOUT_MS = 10_000
 ASK_TOTAL_TIMEOUT_SECONDS = 24
+ASK_MODEL_FAILOVER_DELAY_SECONDS = 1
+ASK_FREE_FALLBACK_MODEL = "gemini-3.1-flash-lite"
 
 app = FastAPI(title="Marketing Intelligence Backend")
 
@@ -109,6 +112,23 @@ def _ask_failure_reason(error: Exception) -> str:
     if status_code == 429 or "quota" in error_message or "resource_exhausted" in error_message:
         return "llm_quota"
     return "llm_provider_error"
+
+
+def _should_fail_over_model(error: Exception) -> bool:
+    if isinstance(error, TimeoutError):
+        return True
+    status_code = getattr(error, "code", None) or getattr(error, "status_code", None)
+    try:
+        return int(status_code) == 503
+    except (TypeError, ValueError):
+        return False
+
+
+def _ask_model_chain() -> list[str]:
+    primary_model = os.getenv("GEMINI_MODEL") or DEFAULT_GEMINI_MODEL
+    if primary_model == ASK_FREE_FALLBACK_MODEL:
+        return [primary_model]
+    return [primary_model, ASK_FREE_FALLBACK_MODEL]
 
 
 def _build_ask_prompt(
@@ -422,7 +442,7 @@ def _find_unverified_ask_numbers(
     return mismatches
 
 
-def _call_gemini_for_answer(prompt: str) -> str:
+def _call_gemini_for_answer(prompt: str, model_name: str | None = None) -> str:
     api_key = os.getenv("GEMINI_API_KEY")
     if not api_key:
         raise RuntimeError("GEMINI_API_KEY is not configured")
@@ -437,7 +457,7 @@ def _call_gemini_for_answer(prompt: str) -> str:
         ),
     )
     response = client.interactions.create(
-        model=os.getenv("GEMINI_MODEL") or DEFAULT_GEMINI_MODEL,
+        model=model_name or os.getenv("GEMINI_MODEL") or DEFAULT_GEMINI_MODEL,
         input=prompt,
     )
     answer = getattr(response, "output_text", None)
@@ -463,48 +483,87 @@ async def ask(payload: AskRequest, request: Request):
     total_llm_latency_ms = 0
     deadline = request_started + ASK_TOTAL_TIMEOUT_SECONDS
     failure_logged = False
+    model_chain = _ask_model_chain()
 
     async def request_answer(prompt: str) -> str:
         nonlocal failure_logged, prompt_size, total_llm_latency_ms
         prompt_size = len(prompt.encode("utf-8"))
         llm_started = time.perf_counter()
-        try:
-            remaining = deadline - llm_started
-            if remaining <= 0:
-                raise TimeoutError("Ask request deadline exceeded")
-            answer = await asyncio.wait_for(
-                run_in_threadpool(_call_gemini_for_answer, prompt),
-                timeout=remaining,
-            )
-        except Exception as exc:
-            llm_latency_ms = round((time.perf_counter() - llm_started) * 1000)
-            total_llm_latency_ms += llm_latency_ms
-            error_code = (
-                getattr(exc, "code", None)
-                or getattr(exc, "status_code", None)
-                or type(exc).__name__
-            )
-            logger.exception(
-                "Ask LLM call failed request_id=%s payload_size_bytes=%d "
-                "prompt_size_bytes=%d llm_latency_ms=%d llm_error_code=%s",
-                request_id,
-                payload_size,
-                prompt_size,
-                llm_latency_ms,
-                error_code,
-            )
-            failure_logged = True
-            raise
+        selected_model = model_chain[0]
+        for model_index, model_name in enumerate(model_chain):
+            selected_model = model_name
+            try:
+                remaining = deadline - time.perf_counter()
+                if remaining <= 0:
+                    raise TimeoutError("Ask request deadline exceeded")
+                answer = await asyncio.wait_for(
+                    run_in_threadpool(
+                        partial(_call_gemini_for_answer, model_name=model_name),
+                        prompt,
+                    ),
+                    timeout=remaining,
+                )
+                break
+            except Exception as exc:
+                fallback_budget = (
+                    ASK_PROVIDER_TIMEOUT_MS / 1000
+                    + ASK_MODEL_FAILOVER_DELAY_SECONDS
+                )
+                if (
+                    model_index + 1 < len(model_chain)
+                    and _should_fail_over_model(exc)
+                    and time.perf_counter() + fallback_budget < deadline
+                ):
+                    logger.warning(
+                        "Ask LLM model unavailable; switching to free fallback "
+                        "request_id=%s primary_model=%s fallback_model=%s "
+                        "payload_size_bytes=%d prompt_size_bytes=%d "
+                        "llm_error_code=%s provider_error_type=%s",
+                        request_id,
+                        model_name,
+                        model_chain[model_index + 1],
+                        payload_size,
+                        prompt_size,
+                        getattr(exc, "code", None) or getattr(exc, "status_code", None),
+                        type(exc).__name__,
+                    )
+                    await asyncio.sleep(ASK_MODEL_FAILOVER_DELAY_SECONDS)
+                    continue
+
+                llm_latency_ms = round((time.perf_counter() - llm_started) * 1000)
+                total_llm_latency_ms += llm_latency_ms
+                error_code = (
+                    getattr(exc, "code", None)
+                    or getattr(exc, "status_code", None)
+                    or type(exc).__name__
+                )
+                logger.exception(
+                    "Ask LLM call failed request_id=%s payload_size_bytes=%d "
+                    "prompt_size_bytes=%d llm_latency_ms=%d model=%s "
+                    "llm_error_code=%s",
+                    request_id,
+                    payload_size,
+                    prompt_size,
+                    llm_latency_ms,
+                    model_name,
+                    error_code,
+                )
+                failure_logged = True
+                raise
+        else:
+            raise RuntimeError("No Gemini model produced an answer")
 
         llm_latency_ms = round((time.perf_counter() - llm_started) * 1000)
         total_llm_latency_ms += llm_latency_ms
         logger.info(
             "Ask LLM call completed request_id=%s payload_size_bytes=%d "
-            "prompt_size_bytes=%d llm_latency_ms=%d",
+            "prompt_size_bytes=%d llm_latency_ms=%d model=%s fallback_used=%s",
             request_id,
             payload_size,
             prompt_size,
             llm_latency_ms,
+            selected_model,
+            selected_model != model_chain[0],
         )
         return answer
 
@@ -526,11 +585,14 @@ async def ask(payload: AskRequest, request: Request):
         if mismatches:
             retry_prompt = (
                 f"{prompt}\n\n"
-                "A numeric claim did not match the exact entity and metric in the "
-                "supplied analysis. Do not repeat "
-                "the mismatched claim. Return ONLY claims whose entity, field, and "
-                "value match the provided JSON; otherwise say 'Not available in "
-                "provided data'. Every number must include its source path."
+                "Your previous draft contained numeric claims that failed validation. "
+                "Do not repeat or rephrase these claims:\n"
+                f"{json.dumps(mismatches, ensure_ascii=False)}\n"
+                "Answer the user's question using only values tied to the exact "
+                "entity and metric in the supplied analysis. Do not calculate, "
+                "estimate, compare, or infer numeric values. If a requested fact "
+                "cannot be supported, say 'Not available in provided data'. "
+                "Every numeric claim must include its source path."
             )
             answer = await request_answer(retry_prompt)
             mismatches = _find_unverified_ask_numbers(
@@ -539,18 +601,26 @@ async def ask(payload: AskRequest, request: Request):
                 payload.compare_data,
             )
         if mismatches:
+            mismatch_fields = sorted(
+                {mismatch.get("field") or "unmapped" for mismatch in mismatches}
+            )
+            mismatch_entity_types = sorted(
+                {mismatch.get("entity_type") or "total" for mismatch in mismatches}
+            )
             logger.warning(
                 "Ask AI response rejected request_id=%s payload_size_bytes=%d "
                 "prompt_size_bytes=%d llm_latency_ms=%d llm_error_code=response_validation "
-                "(%d claim(s))",
+                "claims=%d mismatch_fields=%s mismatch_entity_types=%s",
                 request_id,
                 payload_size,
                 prompt_size,
                 total_llm_latency_ms,
                 len(mismatches),
+                ",".join(mismatch_fields),
+                ",".join(mismatch_entity_types),
             )
             return _ask_error(
-                "llm_provider_error",
+                "response_validation",
                 request_id,
             )
         logger.info(

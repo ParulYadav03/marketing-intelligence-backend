@@ -225,7 +225,7 @@ def test_ask_retries_once_when_numeric_attribution_is_invalid(monkeypatch):
     )
     prompts = []
 
-    def generate_answer(prompt):
+    def generate_answer(prompt, model_name=None):
         prompts.append(prompt)
         return next(answers)
 
@@ -252,7 +252,9 @@ def test_ask_retries_once_when_numeric_attribution_is_invalid(monkeypatch):
     assert response.status_code == 200
     assert response.json()["answer"].startswith("Gift Set Retargeting spent $200")
     assert len(prompts) == 2
-    assert "numeric claim did not match" in prompts[1].lower()
+    assert "previous draft contained numeric claims" in prompts[1].lower()
+    assert '"token": "300"' in prompts[1]
+    assert '"field": "spend"' in prompts[1]
 
 
 def test_ask_rejects_answer_if_retry_still_misattributed(monkeypatch):
@@ -263,7 +265,7 @@ def test_ask_rejects_answer_if_retry_still_misattributed(monkeypatch):
         ]
     )
 
-    def generate_answer(_prompt):
+    def generate_answer(_prompt, model_name=None):
         return next(answers)
 
     async def run_in_threadpool(function, prompt):
@@ -290,7 +292,7 @@ def test_ask_rejects_answer_if_retry_still_misattributed(monkeypatch):
     assert response.json() == {
         "error": "AI service temporarily unavailable",
         "retryable": True,
-        "reason": "llm_provider_error",
+        "reason": "response_validation",
     }
 
 
@@ -307,9 +309,13 @@ def test_ask_provider_failures_return_retryable_503_and_log_request_details(
     error,
     reason,
 ):
-    async def fail_in_threadpool(_function, _prompt):
+    models = []
+
+    async def fail_in_threadpool(function, _prompt):
+        models.append(function.keywords["model_name"])
         raise error
 
+    monkeypatch.delenv("GEMINI_MODEL", raising=False)
     monkeypatch.setattr(main, "run_in_threadpool", fail_in_threadpool)
 
     with caplog.at_level("ERROR", logger=main.__name__):
@@ -333,6 +339,71 @@ def test_ask_provider_failures_return_retryable_503_and_log_request_details(
     assert "request_id=ask-request-123" in caplog.text
     assert "payload_size_bytes=" in caplog.text
     assert "llm_latency_ms=" in caplog.text
+    assert len(models) == (2 if reason == "llm_timeout" else 1)
+
+
+def test_ask_fails_over_to_free_model_when_primary_returns_503(monkeypatch, caplog):
+    class ProviderUnavailableError(Exception):
+        code = 503
+
+    models = []
+    monkeypatch.delenv("GEMINI_MODEL", raising=False)
+
+    async def fail_primary_then_succeed(function, _prompt):
+        model_name = function.keywords["model_name"]
+        models.append(model_name)
+        if model_name == main.DEFAULT_GEMINI_MODEL:
+            raise ProviderUnavailableError("Gemini is experiencing high demand")
+        return "Grounded response"
+
+    monkeypatch.setattr(main, "run_in_threadpool", fail_primary_then_succeed)
+
+    with caplog.at_level("WARNING", logger=main.__name__):
+        response = client.post(
+            "/api/ask",
+            json={
+                "question": "Summarize performance",
+                "market": "China",
+                "analysis": {"kpis": {"total_revenue": 500}},
+            },
+        )
+
+    assert response.status_code == 200
+    assert response.json() == {"answer": "Grounded response"}
+    assert models == [
+        main.DEFAULT_GEMINI_MODEL,
+        main.ASK_FREE_FALLBACK_MODEL,
+    ]
+    assert "switching to free fallback" in caplog.text
+
+
+def test_ask_returns_503_when_primary_and_free_fallback_are_unavailable(monkeypatch):
+    class ProviderUnavailableError(Exception):
+        code = 503
+
+    models = []
+
+    async def always_unavailable(function, _prompt):
+        models.append(function.keywords["model_name"])
+        raise ProviderUnavailableError("Gemini is experiencing high demand")
+
+    monkeypatch.delenv("GEMINI_MODEL", raising=False)
+    monkeypatch.setattr(main, "run_in_threadpool", always_unavailable)
+    response = client.post(
+        "/api/ask",
+        json={
+            "question": "Summarize performance",
+            "market": "China",
+            "analysis": {"kpis": {"total_revenue": 500}},
+        },
+    )
+
+    assert response.status_code == 503
+    assert response.json()["reason"] == "llm_provider_error"
+    assert models == [
+        main.DEFAULT_GEMINI_MODEL,
+        main.ASK_FREE_FALLBACK_MODEL,
+    ]
 
 
 def test_ask_uses_bounded_gemini_timeout_without_retries(monkeypatch):
@@ -340,6 +411,7 @@ def test_ask_uses_bounded_gemini_timeout_without_retries(monkeypatch):
 
     class FakeInteractions:
         def create(self, *, model, input):
+            received["model"] = model
             return type("Response", (), {"output_text": "Grounded response"})()
 
     class FakeClient:
@@ -353,7 +425,14 @@ def test_ask_uses_bounded_gemini_timeout_without_retries(monkeypatch):
     monkeypatch.setenv("GEMINI_API_KEY", "test-key")
     monkeypatch.setattr(main.genai, "Client", create_client)
 
-    assert main._call_gemini_for_answer("prompt") == "Grounded response"
+    assert (
+        main._call_gemini_for_answer(
+            "prompt",
+            model_name=main.ASK_FREE_FALLBACK_MODEL,
+        )
+        == "Grounded response"
+    )
+    assert received["model"] == main.ASK_FREE_FALLBACK_MODEL
     assert received["api_key"] == "test-key"
     assert received["http_options"].timeout == main.ASK_PROVIDER_TIMEOUT_MS
     assert received["http_options"].retry_options.attempts == 1
