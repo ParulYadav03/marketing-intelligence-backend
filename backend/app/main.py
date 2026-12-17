@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import re
 from typing import Any, Literal, Optional
 
 from dotenv import load_dotenv
@@ -121,6 +122,11 @@ USER QUESTION:
 
 INSTRUCTIONS:
 - Interpret the provided analysis only; do not recalculate KPIs or derive new metrics.
+- Only use numbers from the PROVIDED analysis JSON. Do NOT mix totals with campaign/channel numbers.
+- When you say "Campaign X spent $Y", $Y MUST equal campaign_breakdown for X, field spend.
+- When you say "Total spend is $Y", $Y MUST equal kpis.total_spend.
+- If a number is not present for that exact entity and field, say "Not available in provided data"; do not guess.
+- Identify the source path for every numeric claim, for example "(source: campaign_breakdown[1].spend)".
 - Use conversation history to understand references in the current question, but verify claims against the supplied analysis.
 - Treat the current analysis as belonging to the selected market. Use previous market analysis only for explicit cross-market comparisons.
 - Base every claim on supplied analysis values and the selected market context.
@@ -129,6 +135,257 @@ INSTRUCTIONS:
 - If the data is insufficient for a conclusion, say so plainly and state what is missing.
 - Respond with a concise, well-structured answer in plain text.
 """
+
+
+_ASK_FIELD_ALIASES = {
+    "spend": {"spend", "totalspend", "investment", "cost"},
+    "revenue": {"revenue", "totalrevenue", "sales"},
+    "roi": {"roi", "returnoninvestment"},
+    "conversions": {"conversion", "conversions", "totalconversions", "orders"},
+    "clicks": {"click", "clicks", "totalclicks"},
+    "impressions": {"impression", "impressions", "totalimpressions"},
+    "ctr": {"ctr", "clickthroughrate"},
+    "cpc": {"cpc", "costperclick"},
+    "cost_per_conversion": {
+        "costperconversion",
+        "costperacquisition",
+        "cpa",
+    },
+}
+_ASK_FIELD_PATTERNS = (
+    (re.compile(r"\bcost\s+per\s+(?:conversion|acquisition)\b|\bcpa\b", re.I), "cost_per_conversion"),
+    (re.compile(r"\bcost\s+per\s+click\b|\bcpc\b", re.I), "cpc"),
+    (re.compile(r"\bclick[\s-]*through\s+rate\b|\bctr\b", re.I), "ctr"),
+    (re.compile(r"\breturn\s+on\s+investment\b|\broi\b", re.I), "roi"),
+    (re.compile(r"\b(?:spend|spent|spending|investment|costs?)\b", re.I), "spend"),
+    (re.compile(r"\b(?:revenue|sales|returned)\b", re.I), "revenue"),
+    (re.compile(r"\b(?:conversions?|orders?)\b", re.I), "conversions"),
+    (re.compile(r"\bclicks?\b", re.I), "clicks"),
+    (re.compile(r"\bimpressions?\b", re.I), "impressions"),
+)
+_ASK_NUMBER_PATTERN = re.compile(
+    r"(?<![\w/])(?P<number>[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)%?"
+)
+_ASK_SOURCE_PATH_PATTERN = re.compile(
+    r"\b(?:campaign_breakdown|channel_breakdown|daily_trend|kpis)"
+    r"\s*\[\s*\d+\s*\](?:\.[A-Za-z_]\w*)?",
+    re.I,
+)
+
+
+def _normalized_ask_key(value: Any) -> str:
+    return re.sub(r"[^a-z0-9]", "", str(value).casefold())
+
+
+def _numeric_ask_fields(value: Any) -> dict[str, float]:
+    if not isinstance(value, dict):
+        return {}
+    aliases = {
+        alias: field
+        for field, names in _ASK_FIELD_ALIASES.items()
+        for alias in names
+    }
+    fields = {}
+    for key, raw_value in value.items():
+        field = aliases.get(_normalized_ask_key(key))
+        if not field or isinstance(raw_value, bool):
+            continue
+        try:
+            number = float(str(raw_value).replace(",", "").replace("$", "").strip())
+        except (TypeError, ValueError):
+            continue
+        if number == number and abs(number) != float("inf"):
+            fields.setdefault(field, number)
+    return fields
+
+
+def _walk_ask_objects(value: Any):
+    if isinstance(value, dict):
+        yield value
+        for child in value.values():
+            yield from _walk_ask_objects(child)
+    elif isinstance(value, list):
+        for child in value:
+            yield from _walk_ask_objects(child)
+
+
+def _ask_evidence(analysis: dict[str, Any], compare_data: dict[str, Any] | None = None):
+    sources = [("analysis", analysis)]
+    if isinstance(compare_data, dict):
+        compared_analysis = compare_data.get("analysis")
+        if not isinstance(compared_analysis, dict):
+            compared_analysis = compare_data
+        sources.append((str(compare_data.get("market") or "comparison"), compared_analysis))
+
+    totals: list[tuple[str, dict[str, float]]] = []
+    entities: list[tuple[str, str, dict[str, float]]] = []
+    campaign_keys = {
+        "campaignbreakdown", "campaigns", "topcampaigns", "campaigndata",
+    }
+    channel_keys = {
+        "channelbreakdown", "channels", "channeldata",
+    }
+
+    for source_name, source in sources:
+        objects = list(_walk_ask_objects(source))
+        market = source.get("market") if isinstance(source, dict) else None
+        if source_name != "analysis" and not market:
+            market = source_name
+
+        source_totals: list[tuple[str, dict[str, float]]] = []
+        for item in objects:
+            kpis = item.get("kpis")
+            fields = _numeric_ask_fields(kpis)
+            if fields:
+                source_totals.append((str(market or source_name), fields))
+            if item is source:
+                fields = _numeric_ask_fields(item)
+                if fields:
+                    source_totals.append((str(market or source_name), fields))
+
+            for key, rows in item.items():
+                normalized_key = _normalized_ask_key(key)
+                if normalized_key not in campaign_keys | channel_keys or not isinstance(rows, list):
+                    continue
+                entity_type = "campaign" if normalized_key in campaign_keys else "channel"
+                for row in rows:
+                    if not isinstance(row, dict):
+                        continue
+                    name_keys = (
+                        ("campaign", "campaign_name", "campaignName", "name")
+                        if entity_type == "campaign"
+                        else ("channel", "name")
+                    )
+                    name = next(
+                        (
+                            str(row[name_key]).strip()
+                            for name_key in name_keys
+                            if row.get(name_key) is not None and str(row[name_key]).strip()
+                        ),
+                        "",
+                    )
+                    fields = _numeric_ask_fields(row)
+                    if name and fields:
+                        entities.append((entity_type, name, fields))
+
+        totals.extend(source_totals)
+        if isinstance(market, str) and market.strip():
+            for _name, fields in source_totals:
+                if _name == str(market) and fields:
+                    entities.append(("market", str(market), fields))
+
+    return totals, entities
+
+
+def _ask_metric_near_number(text: str, start: int, end: int) -> str | None:
+    left = max(0, start - 60)
+    right = min(len(text), end + 60)
+    context = text[left:right]
+    matches = []
+    for pattern, field in _ASK_FIELD_PATTERNS:
+        for match in pattern.finditer(context):
+            absolute_start = left + match.start()
+            absolute_end = left + match.end()
+            distance = max(start - absolute_end, absolute_start - end, 0)
+            matches.append((distance, field))
+    return min(matches)[1] if matches else None
+
+
+def _number_matches_ask_value(number: float, expected: float) -> bool:
+    return number == expected or (
+        expected != 0 and abs(number - expected) <= abs(expected) * 0.005
+    )
+
+
+def _find_unverified_ask_numbers(
+    answer: str,
+    analysis: dict[str, Any],
+    compare_data: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Validate each numeric claim against the named entity and metric in the analysis."""
+    totals, entities = _ask_evidence(analysis, compare_data)
+    text = _ASK_SOURCE_PATH_PATTERN.sub("", answer)
+    text = re.sub(r"(^|\n)\s*\d+[.)]\s+", r"\1", text)
+    mismatches = []
+
+    for sentence in re.split(r"(?<=[.!?;])\s+|\n+", text):
+        for match in _ASK_NUMBER_PATTERN.finditer(sentence):
+            number_text = match.group("number")
+            number = float(number_text.replace(",", ""))
+            list_marker = re.match(r"^\s*\d+[.)]\s+", sentence)
+            if list_marker and match.start() < list_marker.end():
+                continue
+            if any(
+                date_match.start() <= match.start() < date_match.end()
+                for date_match in re.finditer(r"\b\d{4}-\d{2}-\d{2}\b", sentence)
+            ):
+                continue
+
+            entity_matches = []
+            for entity_type, name, values in entities:
+                for name_match in re.finditer(re.escape(name), sentence, re.I):
+                    if name_match.start() <= match.start() < name_match.end():
+                        entity_matches = []
+                        break
+                    distance = max(
+                        match.start() - name_match.end(),
+                        name_match.start() - match.end(),
+                        0,
+                    )
+                    entity_matches.append(
+                        (distance, entity_type, name, values, name_match.start())
+                    )
+            nearest_entity = min(
+                entity_matches,
+                key=lambda entity_match: entity_match[0],
+                default=None,
+            )
+            field = _ask_metric_near_number(sentence, match.start(), match.end())
+
+            if nearest_entity:
+                _distance, entity_type, entity_name, values, _position = nearest_entity
+                expected = values.get(field) if field else None
+                is_grounded = (
+                    expected is not None
+                    and _number_matches_ask_value(number, expected)
+                )
+                if not is_grounded:
+                    mismatches.append(
+                        {
+                            "token": number_text,
+                            "value": number,
+                            "entity": entity_name,
+                            "entity_type": entity_type,
+                            "field": field,
+                        }
+                    )
+                continue
+
+            if re.search(r"\b(?:campaign|channel)\b", sentence, re.I):
+                mismatches.append(
+                    {
+                        "token": number_text,
+                        "value": number,
+                        "entity": "unspecified campaign or channel",
+                        "field": field,
+                    }
+                )
+                continue
+
+            is_grounded = bool(field) and any(
+                field in values and _number_matches_ask_value(number, values[field])
+                for _source, values in totals
+            )
+            if not is_grounded:
+                mismatches.append(
+                    {
+                        "token": number_text,
+                        "value": number,
+                        "entity": "analysis total",
+                        "field": field,
+                    }
+                )
+    return mismatches
 
 
 def _call_gemini_for_answer(prompt: str) -> str:
@@ -161,6 +418,35 @@ async def ask(payload: AskRequest):
             compare_data=payload.compare_data,
         )
         answer = await run_in_threadpool(_call_gemini_for_answer, prompt)
+        mismatches = _find_unverified_ask_numbers(
+            answer,
+            analysis,
+            payload.compare_data,
+        )
+        if mismatches:
+            retry_prompt = (
+                f"{prompt}\n\n"
+                "A numeric claim did not match the exact entity and metric in the "
+                "supplied analysis. Do not repeat "
+                "the mismatched claim. Return ONLY claims whose entity, field, and "
+                "value match the provided JSON; otherwise say 'Not available in "
+                "provided data'. Every number must include its source path."
+            )
+            answer = await run_in_threadpool(_call_gemini_for_answer, retry_prompt)
+            mismatches = _find_unverified_ask_numbers(
+                answer,
+                analysis,
+                payload.compare_data,
+            )
+        if mismatches:
+            logger.warning(
+                "Ask AI response rejected after numeric attribution validation (%d claim(s))",
+                len(mismatches),
+            )
+            return _ask_error(
+                "AI response could not be verified against the provided data. Please retry.",
+                status_code=502,
+            )
         return {"answer": answer}
     except Exception:
         logger.exception("AI ask request failed")

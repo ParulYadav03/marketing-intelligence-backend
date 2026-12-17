@@ -147,3 +147,144 @@ def test_ask_prompt_includes_only_the_latest_six_history_messages_before_questio
     assert prompt.index("CONVERSATION HISTORY") < prompt.index("USER QUESTION")
     assert prompt.index("The Spring Atelier campaign is best.") < prompt.index("USER QUESTION")
     assert prompt.index("Why is Spring Atelier outperforming?") > prompt.index("USER QUESTION")
+
+
+def test_ask_numeric_validation_rejects_campaign_total_mix():
+    analysis = {
+        "kpis": {"total_spend": 300, "total_revenue": 750, "roi": 150},
+        "campaign_breakdown": [
+            {
+                "campaign": "Gift Set Retargeting",
+                "spend": 200,
+                "revenue": 250,
+                "conversions": 4,
+            }
+        ],
+        "channel_breakdown": [
+            {"channel": "Social", "spend": 200, "revenue": 250, "conversions": 4}
+        ],
+    }
+
+    mismatches = main._find_unverified_ask_numbers(
+        "Gift Set Retargeting spent $300.",
+        analysis,
+    )
+
+    assert len(mismatches) == 1
+    assert mismatches[0]["value"] == 300
+    assert mismatches[0]["entity"] == "Gift Set Retargeting"
+    assert mismatches[0]["field"] == "spend"
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "Gift Set Retargeting spent $200.",
+        "Total spend is $300.",
+    ],
+)
+def test_ask_numeric_validation_accepts_correct_campaign_and_total_values(answer):
+    analysis = {
+        "kpis": {"total_spend": 300, "total_revenue": 750, "roi": 150},
+        "campaign_breakdown": [
+            {
+                "campaign": "Gift Set Retargeting",
+                "spend": 200,
+                "revenue": 250,
+                "conversions": 4,
+            }
+        ],
+        "channel_breakdown": [
+            {"channel": "Social", "spend": 200, "revenue": 250, "conversions": 4}
+        ],
+    }
+
+    assert main._find_unverified_ask_numbers(answer, analysis) == []
+
+
+def test_ask_numeric_validation_handles_campaign_and_total_in_one_answer():
+    analysis = {
+        "kpis": {"total_spend": 300},
+        "campaign_breakdown": [
+            {"campaign": "Gift Set Retargeting", "spend": 200}
+        ],
+    }
+
+    assert main._find_unverified_ask_numbers(
+        "Gift Set Retargeting spend was $200; total spend was $300.",
+        analysis,
+    ) == []
+
+
+def test_ask_retries_once_when_numeric_attribution_is_invalid(monkeypatch):
+    answers = iter(
+        [
+            "Gift Set Retargeting spent $300.",
+            "Gift Set Retargeting spent $200 (source: campaign_breakdown[0].spend).",
+        ]
+    )
+    prompts = []
+
+    def generate_answer(prompt):
+        prompts.append(prompt)
+        return next(answers)
+
+    async def run_in_threadpool(function, prompt):
+        return function(prompt)
+
+    monkeypatch.setattr(main, "_call_gemini_for_answer", generate_answer)
+    monkeypatch.setattr(main, "run_in_threadpool", run_in_threadpool)
+
+    response = client.post(
+        "/api/ask",
+        json={
+            "question": "How much did Gift Set Retargeting spend?",
+            "market": "China",
+            "analysis": {
+                "kpis": {"total_spend": 300},
+                "campaign_breakdown": [
+                    {"campaign": "Gift Set Retargeting", "spend": 200}
+                ],
+            },
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.json()["answer"].startswith("Gift Set Retargeting spent $200")
+    assert len(prompts) == 2
+    assert "numeric claim did not match" in prompts[1].lower()
+
+
+def test_ask_rejects_answer_if_retry_still_misattributed(monkeypatch):
+    answers = iter(
+        [
+            "Gift Set Retargeting spent $300.",
+            "Gift Set Retargeting spent $300.",
+        ]
+    )
+
+    def generate_answer(_prompt):
+        return next(answers)
+
+    async def run_in_threadpool(function, prompt):
+        return function(prompt)
+
+    monkeypatch.setattr(main, "_call_gemini_for_answer", generate_answer)
+    monkeypatch.setattr(main, "run_in_threadpool", run_in_threadpool)
+
+    response = client.post(
+        "/api/ask",
+        json={
+            "question": "How much did Gift Set Retargeting spend?",
+            "market": "China",
+            "analysis": {
+                "kpis": {"total_spend": 300},
+                "campaign_breakdown": [
+                    {"campaign": "Gift Set Retargeting", "spend": 200}
+                ],
+            },
+        },
+    )
+
+    assert response.status_code == 502
+    assert "could not be verified" in response.json()["error"]

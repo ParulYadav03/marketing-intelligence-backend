@@ -758,3 +758,127 @@ def test_icp_llm_does_not_run_without_channel_metrics(monkeypatch, analysis):
             market="China",
             brand_context="Brand context.",
         )
+
+
+def test_icp_parses_fenced_json_with_extra_text_and_missing_optional_fields():
+    response_text = """The profile follows:
+```json
+{
+  "who": {"evidence": "Based on: Gift Set Retargeting"},
+  "best_channels": [{"channel": "Social"}]
+}
+```
+End of profile."""
+
+    profile = recommender._parse_icp_response(
+        response_text,
+        [{"channel": "Social"}],
+        [{"campaign": "Gift Set Retargeting"}],
+    )
+
+    assert profile["who"]["age_band"] == "Not available in provided data"
+    assert profile["who"]["motivation"] == "Not available in provided data"
+    assert profile["who"]["occasion"] == "Not available in provided data"
+    assert profile["who"]["evidence"] == "Based on: Gift Set Retargeting"
+    assert profile["behaviour"] == "Not available in provided data"
+    assert profile["best_channels"] == [
+        {"channel": "Social", "why": "Not available in provided data"}
+    ]
+    assert profile["what_not_to_do"] == ["Not available in provided data"] * 3
+
+
+def test_icp_route_returns_502_when_core_profile_is_missing(monkeypatch):
+    class FakeInteractions:
+        def create(self, *, model, input, response_format):
+            return SimpleNamespace(
+                output_text=json.dumps(
+                    {
+                        "behaviour": "Not measured.",
+                        "best_channels": [{"channel": "Email", "why": "Top observed ROI."}],
+                        "what_not_to_do": ["Avoid discounts.", "Avoid mass ads.", "Avoid broad reach."],
+                    }
+                )
+            )
+
+    class FakeClient:
+        interactions = FakeInteractions()
+
+    monkeypatch.setattr(recommender, "_get_client", lambda: FakeClient())
+    response = client.post(
+        "/api/recommendations/icp",
+        json={
+            "market": "China",
+            "analysis": {
+                "kpis": {"total_spend": 300, "total_revenue": 750},
+                "channel_breakdown": [
+                    {"channel": "Email", "spend": 300, "revenue": 750}
+                ],
+            },
+        },
+    )
+
+    assert response.status_code == 502
+    assert response.json()["error"] == "ICP generation failed, please retry."
+
+
+def test_icp_retries_once_after_invalid_output_then_returns_generated_profile(monkeypatch):
+    valid_output = {
+        "who": {
+            "age_band": "Not measured",
+            "motivation": "Not measured",
+            "occasion": "Not measured",
+            "evidence": "Based on: Gift Set Retargeting",
+        },
+        "behaviour": "Not measured in provided data.",
+        "best_channels": [
+            {"channel": "Social", "why": "Highest observed revenue."}
+        ],
+        "what_not_to_do": [
+            "Avoid discounts.",
+            "Avoid mass ads.",
+            "Avoid broad distribution.",
+        ],
+    }
+
+    class FakeInteractions:
+        def __init__(self):
+            self.calls = []
+            self.outputs = ["not valid JSON", json.dumps(valid_output)]
+
+        def create(self, *, model, input, response_format):
+            self.calls.append(input)
+            return SimpleNamespace(output_text=self.outputs[len(self.calls) - 1])
+
+    interactions = FakeInteractions()
+
+    class FakeClient:
+        pass
+
+    FakeClient.interactions = interactions
+    monkeypatch.setattr(recommender, "_get_client", lambda: FakeClient())
+    response = client.post(
+        "/api/recommendations/icp",
+        json={
+            "market": "China",
+            "analysis": {
+                "kpis": {"total_spend": 300, "total_revenue": 750},
+                "channel_breakdown": [
+                    {"channel": "Social", "spend": 200, "revenue": 250}
+                ],
+                "campaign_breakdown": [
+                    {
+                        "campaign": "Gift Set Retargeting",
+                        "channel": "Social",
+                        "spend": 200,
+                        "revenue": 250,
+                    }
+                ],
+            },
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "generated"
+    assert response.json()["market"] == "China"
+    assert len(interactions.calls) == 2
+    assert "Return ONLY valid JSON" in interactions.calls[1]

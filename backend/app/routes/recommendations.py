@@ -155,7 +155,7 @@ async def generate_icp(body: ICPRequest):
         return _error("AI is unavailable, please try again.", status_code=503)
     except InvalidRecommendationResponseError:
         logger.exception("AI returned an invalid ICP response")
-        return _error("AI returned an unusable ICP. Please try again.", status_code=502)
+        return _error("ICP generation failed, please retry.", status_code=502)
     except ValueError as exc:
         return _error(str(exc))
     except Exception:

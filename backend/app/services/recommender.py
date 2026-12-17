@@ -1,6 +1,8 @@
 import json
+import logging
 import math
 import os
+import re
 from typing import Any
 
 try:
@@ -12,6 +14,7 @@ PRIORITY_ORDER = {"High": 0, "Medium": 1, "Low": 2}
 ALLOWED_LEVELS = {"High", "Medium", "Low"}
 MAX_RECOMMENDATIONS = 8
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
+logger = logging.getLogger(__name__)
 RECOMMENDATION_RESPONSE_SCHEMA = {
     "type": "object",
     "properties": {
@@ -104,9 +107,16 @@ def _build_icp_prompt(
     context: dict[str, Any],
     market: str,
     brand_context: str,
+    strict_json: bool = False,
 ) -> str:
     metrics_json = json.dumps(context, ensure_ascii=False, allow_nan=False, indent=2)
     channels = [row["channel"] for row in context["channels"]]
+    retry_instruction = ""
+    if strict_json:
+        retry_instruction = (
+            "\nRETRY REQUIREMENT: Return ONLY valid JSON, no markdown, no extra text, "
+            f"exactly this schema: {json.dumps(ICP_RESPONSE_SCHEMA, ensure_ascii=False)}"
+        )
     return f"""You are a luxury customer-insight analyst for Maison Allelique.
 
 BRAND AND MARKET CONTEXT:
@@ -141,7 +151,44 @@ Rules:
 - Keep evidence concise and use exactly "Based on: " followed by an exact campaign or channel name from the supplied data.
 - Return exactly three luxury-protective what_not_to_do bullets, each no longer than 8 words. Never recommend discounts, promotions, coupons, mass advertising, broad untargeted outreach, or mass distribution.
 - Do not invent KPI values, causes, benchmarks, or projected outcomes. State when the data does not support a conclusion.
+{retry_instruction}
 """
+
+
+def _extract_icp_json(response_text: str) -> dict[str, Any]:
+    if not isinstance(response_text, str):
+        raise InvalidRecommendationResponseError("AI response was not valid JSON")
+
+    text = re.sub(r"^\s*```(?:json)?\s*", "", response_text, flags=re.IGNORECASE)
+    text = re.sub(r"\s*```\s*$", "", text)
+    decoder = json.JSONDecoder()
+    for start, character in enumerate(text):
+        if character != "{":
+            continue
+        try:
+            payload, _end = decoder.raw_decode(text, start)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(payload, dict):
+            return payload
+    raise InvalidRecommendationResponseError("AI response was not valid JSON")
+
+
+def _redact_icp_log_output(response_text: Any) -> str:
+    text = str(response_text)
+    text = re.sub(
+        r"\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b",
+        "[redacted email]",
+        text,
+        flags=re.IGNORECASE,
+    )
+    text = re.sub(r"\+?\d[\d\s().-]{8,}\d", "[redacted phone]", text)
+    text = re.sub(
+        r"\b(?:AIza[0-9A-Za-z_-]{20,}|(?:sk-|sb_secret_)[A-Za-z0-9_-]{16,}|eyJ[A-Za-z0-9_-]{30,})\b",
+        "[redacted credential]",
+        text,
+    )
+    return text
 
 
 def _parse_icp_response(
@@ -149,30 +196,29 @@ def _parse_icp_response(
     channels: list[dict[str, Any]],
     campaigns: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    try:
-        payload = json.loads(response_text)
-    except (TypeError, json.JSONDecodeError) as exc:
-        raise InvalidRecommendationResponseError("AI response was not valid JSON") from exc
+    payload = _extract_icp_json(response_text)
 
     who = payload.get("who") if isinstance(payload, dict) else None
     if not isinstance(who, dict):
         raise InvalidRecommendationResponseError("AI ICP response did not contain a valid who block")
 
+    unavailable = "Not available in provided data"
     normalized_who = {
-        key: str(who.get(key) or "").strip()
+        key: str(who.get(key)).strip()
+        if isinstance(who.get(key), str) and who[key].strip()
+        else unavailable
         for key in ("age_band", "motivation", "occasion", "evidence")
     }
-    behaviour = str(payload.get("behaviour") or "").strip()
+    behaviour_value = payload.get("behaviour")
+    behaviour = (
+        behaviour_value.strip()
+        if isinstance(behaviour_value, str) and behaviour_value.strip()
+        else unavailable
+    )
     raw_channels = payload.get("best_channels")
     raw_avoid = payload.get("what_not_to_do")
-    if (
-        not all(normalized_who.values())
-        or not behaviour
-        or not isinstance(raw_channels, list)
-        or not isinstance(raw_avoid, list)
-        or len(raw_avoid) != 3
-    ):
-        raise InvalidRecommendationResponseError("AI ICP response is missing required content")
+    if not isinstance(raw_channels, list):
+        raise InvalidRecommendationResponseError("AI ICP response is missing its core channel profile")
 
     allowed_channels = {
         str(row.get("channel") or "").strip().casefold(): str(row.get("channel") or "").strip()
@@ -182,14 +228,15 @@ def _parse_icp_response(
     normalized_channels = []
     for item in raw_channels[:3]:
         if not isinstance(item, dict):
-            raise InvalidRecommendationResponseError("AI ICP response contains an invalid channel")
+            continue
         requested = str(item.get("channel") or "").strip()
         channel = allowed_channels.get(requested.casefold())
-        why = str(item.get("why") or "").strip()
-        if not channel or not why:
-            raise InvalidRecommendationResponseError("AI ICP response used an unsupported channel")
+        if not channel:
+            continue
+        raw_why = item.get("why")
+        why = raw_why.strip() if isinstance(raw_why, str) and raw_why.strip() else unavailable
         normalized_channels.append({"channel": channel, "why": why})
-    if len(normalized_channels) < min(2, len(allowed_channels)):
+    if not normalized_channels:
         raise InvalidRecommendationResponseError("AI ICP response did not identify a supported channel")
 
     source_names = {
@@ -199,14 +246,24 @@ def _parse_icp_response(
     }
     source_names.update(allowed_channels)
     evidence = normalized_who["evidence"]
-    if not evidence.casefold().startswith("based on: ") or not any(
-        name in evidence.casefold() for name in source_names
+    if evidence != unavailable and (
+        not evidence.casefold().startswith("based on: ")
+        or not any(
+            name in evidence.casefold() for name in source_names
+        )
     ):
-        raise InvalidRecommendationResponseError("AI ICP response did not cite a supplied campaign or channel")
+        normalized_who["evidence"] = unavailable
 
-    avoid = [str(item).strip() for item in raw_avoid]
-    if any(not item for item in avoid):
-        raise InvalidRecommendationResponseError("AI ICP response contains an empty guardrail")
+    avoid = (
+        [
+            item.strip()
+            for item in raw_avoid
+            if isinstance(item, str) and item.strip()
+        ][:3]
+        if isinstance(raw_avoid, list)
+        else []
+    )
+    avoid.extend([unavailable] * (3 - len(avoid)))
 
     return {
         "who": normalized_who,
@@ -703,30 +760,53 @@ def generate_icp_profile(
         raise InsufficientICPDataError("Insufficient data to define ICP for this market")
 
     client = _get_client()
-    try:
-        response = client.interactions.create(
-            model=os.getenv("GEMINI_MODEL") or DEFAULT_GEMINI_MODEL,
-            input=_build_icp_prompt(context, market, brand_context),
-            response_format={
-                "type": "text",
-                "mime_type": "application/json",
-                "schema": ICP_RESPONSE_SCHEMA,
-            },
-        )
-    except Exception as exc:
-        raise RecommendationUnavailableError(
-            "The AI provider could not generate an ICP"
-        ) from exc
+    profile = None
+    for attempt in range(2):
+        try:
+            response = client.interactions.create(
+                model=os.getenv("GEMINI_MODEL") or DEFAULT_GEMINI_MODEL,
+                input=_build_icp_prompt(
+                    context,
+                    market,
+                    brand_context,
+                    strict_json=attempt == 1,
+                ),
+                response_format={
+                    "type": "text",
+                    "mime_type": "application/json",
+                    "schema": ICP_RESPONSE_SCHEMA,
+                },
+            )
+        except Exception as exc:
+            raise RecommendationUnavailableError(
+                "The AI provider could not generate an ICP"
+            ) from exc
 
-    response_text = getattr(response, "output_text", None)
-    if not isinstance(response_text, str) or not response_text.strip():
-        raise InvalidRecommendationResponseError("AI provider returned an empty ICP response")
+        response_text = getattr(response, "output_text", None)
+        try:
+            if not isinstance(response_text, str) or not response_text.strip():
+                raise InvalidRecommendationResponseError(
+                    "AI provider returned an empty ICP response"
+                )
+            profile = _parse_icp_response(
+                response_text,
+                context["channels"],
+                context.get("top_campaigns", []),
+            )
+            break
+        except InvalidRecommendationResponseError as exc:
+            logger.warning(
+                "ICP response validation failed on attempt %d/2: %s; raw output=%r",
+                attempt + 1,
+                exc,
+                _redact_icp_log_output(response_text),
+            )
+            if attempt == 1:
+                raise
 
-    profile = _parse_icp_response(
-        response_text,
-        context["channels"],
-        context.get("top_campaigns", []),
-    )
+    if profile is None:
+        raise InvalidRecommendationResponseError("AI provider returned an unusable ICP")
+
     who = profile["who"]
     if not _has_customer_attribute(
         insights,
@@ -754,7 +834,10 @@ def generate_icp_profile(
         {"behaviour", "behavior", "purchasebehaviour", "purchasebehavior", "customerjourney"},
     ):
         behaviour = profile["behaviour"]
-        if "hypothesis" not in behaviour.casefold() and "not measured" not in behaviour.casefold():
+        if not any(
+            marker in behaviour.casefold()
+            for marker in ("hypothesis", "not measured", "not available")
+        ):
             profile["behaviour"] = (
                 "Strategic hypothesis based on market context, not directly measured: "
                 f"{behaviour}"
