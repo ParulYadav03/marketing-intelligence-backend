@@ -149,6 +149,65 @@ def test_ask_prompt_includes_only_the_latest_six_history_messages_before_questio
     assert prompt.index("Why is Spring Atelier outperforming?") > prompt.index("USER QUESTION")
 
 
+def test_ask_strips_source_citation_without_changing_currency(monkeypatch):
+    def build_prompt(**_kwargs):
+        return "mock prompt"
+
+    async def return_cited_answer(_function, _prompt):
+        return "Total Revenue: ¥5,329.12 (source: campaign_breakdown[13].revenue)"
+
+    monkeypatch.setattr(main, "_build_ask_prompt", build_prompt)
+    monkeypatch.setattr(main, "run_in_threadpool", return_cited_answer)
+
+    response = client.post(
+        "/api/ask",
+        json={
+            "question": "What was total revenue?",
+            "market": "China",
+            "analysis": {"kpis": {"total_revenue": 5329.12}},
+        },
+    )
+
+    assert response.status_code == 200
+    answer = response.json()["answer"]
+    assert answer == "Total Revenue: ¥5,329.12"
+    assert "source:" not in answer
+    assert "campaign_breakdown" not in answer
+
+
+def test_ask_cleans_deterministic_fallback_citations_without_revalidation(monkeypatch):
+    async def return_answer(_function, _prompt):
+        return "Unverified ROI: 999%."
+
+    def force_mismatch(*_args, **_kwargs):
+        return [{"field": "roi", "entity_type": "campaign", "value": 999, "expected": 200}]
+
+    monkeypatch.setattr(main, "_build_ask_prompt", lambda **_kwargs: "mock prompt")
+    monkeypatch.setattr(main, "run_in_threadpool", return_answer)
+    monkeypatch.setattr(main, "_find_unverified_ask_numbers", force_mismatch)
+    monkeypatch.setattr(
+        main,
+        "_build_deterministic_ask_fallback",
+        lambda *_args, **_kwargs: (
+            "Revenue: ¥5,329.12 (source: campaign_breakdown[13].revenue)"
+        ),
+    )
+
+    response = client.post(
+        "/api/ask",
+        json={
+            "question": "Summarize revenue",
+            "market": "China",
+            "analysis": {},
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.json()["answer"] == "Revenue: ¥5,329.12"
+    assert response.json()["grounded"] is True
+    assert response.json()["source"] == "deterministic_fallback"
+
+
 def test_ask_numeric_validation_rejects_campaign_total_mix():
     analysis = {
         "kpis": {"total_spend": 300, "total_revenue": 750, "roi": 150},

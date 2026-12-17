@@ -185,14 +185,17 @@ INSTRUCTIONS:
 - When you say "Campaign X spent $Y", $Y MUST equal campaign_breakdown for X, field spend.
 - When you say "Total spend is $Y", $Y MUST equal kpis.total_spend.
 - If a number is not present for that exact entity and field, say "Not available in provided data"; do not guess or reuse a similar channel/campaign/total value.
-- Identify the source path for every numeric claim, for example "(source: campaign_breakdown[1].spend)".
+- Include "(source: ...)" in your DRAFT for validation, but the FINAL answer MUST NOT contain any "(source: ...)" text.
+- Format the final answer as Markdown, using headings and bullets when helpful.
+- GOOD: "- **Lune d'Or Discovery (Social) Revenue:** ¥5,329.12"
+- BAD: "- **Lune d'Or Discovery (Social) Revenue:** ¥5,329.12 (source: campaign_breakdown[13].revenue)"
 - Use conversation history to understand references in the current question, but verify claims against the supplied analysis.
 - Treat the current analysis as belonging to the selected market. Use previous market analysis only for explicit cross-market comparisons.
 - Base every claim on supplied analysis values and the selected market context.
 - Give clear, actionable guidance aligned with Maison Allelique's ultra-luxury positioning.
 - Never suggest discounting, promotions, coupons, mass marketing, or volume-driven tactics.
 - If the data is insufficient for a conclusion, say so plainly and state what is missing.
-- Respond with a concise, well-structured answer in plain text.
+- Respond with a concise, well-structured Markdown answer.
 """
 
 
@@ -243,6 +246,22 @@ _ASK_SOURCE_PATH_PATTERN = re.compile(
     r"\s*\[\s*\d+\s*\](?:\.[A-Za-z_]\w*)?",
     re.I,
 )
+_ASK_SOURCE_CITATION_CLEANUP_PATTERN = re.compile(
+    r"\s*\(source:[^)]+\)",
+    re.I,
+)
+_ASK_SOURCE_PATH_CLEANUP_PATTERN = re.compile(
+    r"\b(?:campaign_breakdown|channel_breakdown)\s*\[\s*\d+\s*\]"
+    r"\s*\.\s*\w+\b|\bkpis\s*\.\s*\w+\b",
+    re.I,
+)
+
+
+def _clean_ask_answer(answer: str) -> str:
+    cleaned = _ASK_SOURCE_CITATION_CLEANUP_PATTERN.sub("", answer)
+    cleaned = _ASK_SOURCE_PATH_CLEANUP_PATTERN.sub("", cleaned)
+    cleaned = re.sub(r"[ \t]+([,.;:!?])", r"\1", cleaned)
+    return cleaned.strip()
 
 
 def _normalized_ask_key(value: Any) -> str:
@@ -1301,7 +1320,7 @@ async def ask(payload: AskRequest, request: Request):
                 )
                 return JSONResponse(
                     content={
-                        "answer": deterministic_answer,
+                        "answer": _clean_ask_answer(deterministic_answer),
                         "grounded": True,
                         "source": "deterministic_fallback",
                     },
@@ -1345,7 +1364,7 @@ async def ask(payload: AskRequest, request: Request):
             total_llm_latency_ms,
         )
         return JSONResponse(
-            content={"answer": answer},
+            content={"answer": _clean_ask_answer(answer)},
             headers={"X-Request-ID": request_id},
         )
     except Exception as exc:
