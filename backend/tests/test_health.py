@@ -1,15 +1,29 @@
 from fastapi.testclient import TestClient
 
+from app import main
 from app.main import app
 from app.routes import analyze as analyze_routes, history as history_routes
 
 client = TestClient(app)
 
 
-def test_health():
+def test_health_reports_ai_configuration(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setattr(main, "genai", object())
+
     response = client.get("/health")
+
     assert response.status_code == 200
-    assert response.json() == {"status": "ok"}
+    assert response.json() == {"status": "ok", "ai_available": True}
+
+
+def test_health_reports_ai_unavailable_without_configuration(monkeypatch):
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+
+    response = client.get("/health")
+
+    assert response.status_code == 200
+    assert response.json() == {"status": "ok", "ai_available": False}
 
 
 def test_save_analysis_endpoint(monkeypatch):

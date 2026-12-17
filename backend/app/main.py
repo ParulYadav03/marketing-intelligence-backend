@@ -169,4 +169,7 @@ async def ask(payload: AskRequest):
 
 @app.get("/health")
 def health():
-    return {"status": "ok"}
+    return {
+        "status": "ok",
+        "ai_available": bool(os.getenv("GEMINI_API_KEY")) and genai is not None,
+    }
