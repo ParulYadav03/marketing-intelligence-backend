@@ -34,6 +34,8 @@ DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 ASK_PROVIDER_TIMEOUT_MS = 10_000
 ASK_TOTAL_TIMEOUT_SECONDS = 24
 ASK_MODEL_FAILOVER_DELAY_SECONDS = 1
+ASK_FALLBACK_RETRY_DELAY_SECONDS = 2
+ASK_FALLBACK_RETRY_LIMIT = 1
 ASK_FREE_FALLBACK_MODEL = "gemini-3.1-flash-lite"
 
 app = FastAPI(title="Marketing Intelligence Backend")
@@ -93,12 +95,16 @@ def _ask_error(reason: str, request_id: str) -> JSONResponse:
     )
 
 
-def _ask_failure_reason(error: Exception) -> str:
+def _provider_status_code(error: Exception) -> int | None:
     status_code = getattr(error, "code", None) or getattr(error, "status_code", None)
     try:
-        status_code = int(status_code)
+        return int(status_code)
     except (TypeError, ValueError):
-        status_code = None
+        return None
+
+
+def _ask_failure_reason(error: Exception) -> str:
+    status_code = _provider_status_code(error)
 
     error_name = type(error).__name__.casefold()
     error_message = str(error).casefold()
@@ -111,17 +117,13 @@ def _ask_failure_reason(error: Exception) -> str:
         return "llm_timeout"
     if status_code == 429 or "quota" in error_message or "resource_exhausted" in error_message:
         return "llm_quota"
+    if status_code == 503:
+        return "llm_provider_503"
     return "llm_provider_error"
 
 
 def _should_fail_over_model(error: Exception) -> bool:
-    if isinstance(error, TimeoutError):
-        return True
-    status_code = getattr(error, "code", None) or getattr(error, "status_code", None)
-    try:
-        return int(status_code) == 503
-    except (TypeError, ValueError):
-        return False
+    return isinstance(error, TimeoutError) or _provider_status_code(error) == 503
 
 
 def _ask_model_chain() -> list[str]:
@@ -484,77 +486,131 @@ async def ask(payload: AskRequest, request: Request):
     deadline = request_started + ASK_TOTAL_TIMEOUT_SECONDS
     failure_logged = False
     model_chain = _ask_model_chain()
+    fallback_retry_count = 0
 
     async def request_answer(prompt: str) -> str:
-        nonlocal failure_logged, prompt_size, total_llm_latency_ms
+        nonlocal failure_logged, fallback_retry_count
+        nonlocal prompt_size, total_llm_latency_ms
         prompt_size = len(prompt.encode("utf-8"))
         llm_started = time.perf_counter()
         selected_model = model_chain[0]
+        answer_received = False
         for model_index, model_name in enumerate(model_chain):
             selected_model = model_name
-            try:
-                remaining = deadline - time.perf_counter()
-                if remaining <= 0:
-                    raise TimeoutError("Ask request deadline exceeded")
-                answer = await asyncio.wait_for(
-                    run_in_threadpool(
-                        partial(_call_gemini_for_answer, model_name=model_name),
-                        prompt,
-                    ),
-                    timeout=remaining,
-                )
-                break
-            except Exception as exc:
-                fallback_budget = (
-                    ASK_PROVIDER_TIMEOUT_MS / 1000
-                    + ASK_MODEL_FAILOVER_DELAY_SECONDS
-                )
-                if (
-                    model_index + 1 < len(model_chain)
-                    and _should_fail_over_model(exc)
-                    and time.perf_counter() + fallback_budget < deadline
-                ):
-                    logger.warning(
-                        "Ask LLM model unavailable; switching to free fallback "
-                        "request_id=%s primary_model=%s fallback_model=%s "
-                        "payload_size_bytes=%d prompt_size_bytes=%d "
-                        "llm_error_code=%s provider_error_type=%s",
+            while True:
+                try:
+                    remaining = deadline - time.perf_counter()
+                    if remaining <= 0:
+                        raise TimeoutError("Ask request deadline exceeded")
+                    answer = await asyncio.wait_for(
+                        run_in_threadpool(
+                            partial(_call_gemini_for_answer, model_name=model_name),
+                            prompt,
+                        ),
+                        timeout=remaining,
+                    )
+                    answer_received = True
+                    break
+                except Exception as exc:
+                    fallback_budget = (
+                        ASK_PROVIDER_TIMEOUT_MS / 1000
+                        + ASK_MODEL_FAILOVER_DELAY_SECONDS
+                    )
+                    if (
+                        model_index + 1 < len(model_chain)
+                        and _should_fail_over_model(exc)
+                        and time.perf_counter() + fallback_budget < deadline
+                    ):
+                        logger.warning(
+                            "Ask LLM model unavailable; switching to free fallback "
+                            "request_id=%s primary_model=%s fallback_model=%s "
+                            "payload_size_bytes=%d prompt_size_bytes=%d "
+                            "llm_error_code=%s provider_error_type=%s",
+                            request_id,
+                            model_name,
+                            model_chain[model_index + 1],
+                            payload_size,
+                            prompt_size,
+                            _provider_status_code(exc) or type(exc).__name__,
+                            type(exc).__name__,
+                        )
+                        await asyncio.sleep(ASK_MODEL_FAILOVER_DELAY_SECONDS)
+                        break
+
+                    if (
+                        model_index > 0
+                        and _provider_status_code(exc) == 503
+                        and fallback_retry_count < ASK_FALLBACK_RETRY_LIMIT
+                        and (
+                            time.perf_counter()
+                            + ASK_FALLBACK_RETRY_DELAY_SECONDS
+                            < deadline
+                        )
+                    ):
+                        fallback_retry_count += 1
+                        logger.warning(
+                            "Ask LLM fallback returned 503; retrying once "
+                            "request_id=%s fallback_model=%s retry=%d/%d "
+                            "retry_delay_seconds=%d payload_size_bytes=%d "
+                            "prompt_size_bytes=%d",
+                            request_id,
+                            model_name,
+                            fallback_retry_count,
+                            ASK_FALLBACK_RETRY_LIMIT,
+                            ASK_FALLBACK_RETRY_DELAY_SECONDS,
+                            payload_size,
+                            prompt_size,
+                        )
+                        await asyncio.sleep(ASK_FALLBACK_RETRY_DELAY_SECONDS)
+                        continue
+
+                    llm_latency_ms = round((time.perf_counter() - llm_started) * 1000)
+                    total_llm_latency_ms += llm_latency_ms
+                    error_code = (
+                        _provider_status_code(exc)
+                        or type(exc).__name__
+                    )
+                    if model_index > 0:
+                        logger.error(
+                            "Ask LLM fallback failed request_id=%s fallback_model=%s "
+                            "fallback_attempt=%d llm_error_code=%s "
+                            "provider_error_type=%s",
+                            request_id,
+                            model_name,
+                            fallback_retry_count + 1,
+                            error_code,
+                            type(exc).__name__,
+                        )
+                    logger.exception(
+                        "Ask LLM call failed request_id=%s payload_size_bytes=%d "
+                        "prompt_size_bytes=%d llm_latency_ms=%d model=%s "
+                        "llm_error_code=%s",
                         request_id,
-                        model_name,
-                        model_chain[model_index + 1],
                         payload_size,
                         prompt_size,
-                        getattr(exc, "code", None) or getattr(exc, "status_code", None),
-                        type(exc).__name__,
+                        llm_latency_ms,
+                        model_name,
+                        error_code,
                     )
-                    await asyncio.sleep(ASK_MODEL_FAILOVER_DELAY_SECONDS)
-                    continue
-
-                llm_latency_ms = round((time.perf_counter() - llm_started) * 1000)
-                total_llm_latency_ms += llm_latency_ms
-                error_code = (
-                    getattr(exc, "code", None)
-                    or getattr(exc, "status_code", None)
-                    or type(exc).__name__
-                )
-                logger.exception(
-                    "Ask LLM call failed request_id=%s payload_size_bytes=%d "
-                    "prompt_size_bytes=%d llm_latency_ms=%d model=%s "
-                    "llm_error_code=%s",
-                    request_id,
-                    payload_size,
-                    prompt_size,
-                    llm_latency_ms,
-                    model_name,
-                    error_code,
-                )
-                failure_logged = True
-                raise
+                    failure_logged = True
+                    raise
+            if answer_received:
+                break
         else:
             raise RuntimeError("No Gemini model produced an answer")
 
         llm_latency_ms = round((time.perf_counter() - llm_started) * 1000)
         total_llm_latency_ms += llm_latency_ms
+        if selected_model != model_chain[0]:
+            logger.info(
+                "Ask LLM fallback succeeded request_id=%s primary_model=%s "
+                "fallback_model=%s fallback_retries=%d llm_latency_ms=%d",
+                request_id,
+                model_chain[0],
+                selected_model,
+                fallback_retry_count,
+                llm_latency_ms,
+            )
         logger.info(
             "Ask LLM call completed request_id=%s payload_size_bytes=%d "
             "prompt_size_bytes=%d llm_latency_ms=%d model=%s fallback_used=%s",

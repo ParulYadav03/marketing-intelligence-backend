@@ -377,33 +377,97 @@ def test_ask_fails_over_to_free_model_when_primary_returns_503(monkeypatch, capl
     assert "switching to free fallback" in caplog.text
 
 
-def test_ask_returns_503_when_primary_and_free_fallback_are_unavailable(monkeypatch):
+def test_ask_returns_503_when_primary_and_free_fallback_are_unavailable(
+    monkeypatch, caplog
+):
     class ProviderUnavailableError(Exception):
         code = 503
 
     models = []
+    delays = []
 
     async def always_unavailable(function, _prompt):
         models.append(function.keywords["model_name"])
         raise ProviderUnavailableError("Gemini is experiencing high demand")
 
+    async def record_sleep(delay):
+        delays.append(delay)
+
     monkeypatch.delenv("GEMINI_MODEL", raising=False)
     monkeypatch.setattr(main, "run_in_threadpool", always_unavailable)
-    response = client.post(
-        "/api/ask",
-        json={
-            "question": "Summarize performance",
-            "market": "China",
-            "analysis": {"kpis": {"total_revenue": 500}},
-        },
-    )
+    monkeypatch.setattr(main.asyncio, "sleep", record_sleep)
+    with caplog.at_level("ERROR", logger=main.__name__):
+        response = client.post(
+            "/api/ask",
+            json={
+                "question": "Summarize performance",
+                "market": "China",
+                "analysis": {"kpis": {"total_revenue": 500}},
+            },
+        )
 
     assert response.status_code == 503
-    assert response.json()["reason"] == "llm_provider_error"
+    assert response.json() == {
+        "error": "AI service temporarily unavailable",
+        "retryable": True,
+        "reason": "llm_provider_503",
+    }
     assert models == [
         main.DEFAULT_GEMINI_MODEL,
         main.ASK_FREE_FALLBACK_MODEL,
+        main.ASK_FREE_FALLBACK_MODEL,
     ]
+    assert delays == [
+        main.ASK_MODEL_FAILOVER_DELAY_SECONDS,
+        main.ASK_FALLBACK_RETRY_DELAY_SECONDS,
+    ]
+    assert "Ask LLM fallback failed" in caplog.text
+    assert "fallback_attempt=2" in caplog.text
+
+
+def test_ask_fallback_retries_once_and_can_recover(monkeypatch, caplog):
+    class ProviderUnavailableError(Exception):
+        code = 503
+
+    models = []
+    delays = []
+
+    async def fail_twice_then_succeed(function, _prompt):
+        model_name = function.keywords["model_name"]
+        models.append(model_name)
+        if len(models) < 3:
+            raise ProviderUnavailableError("Gemini is experiencing high demand")
+        return "Grounded response"
+
+    async def record_sleep(delay):
+        delays.append(delay)
+
+    monkeypatch.delenv("GEMINI_MODEL", raising=False)
+    monkeypatch.setattr(main, "run_in_threadpool", fail_twice_then_succeed)
+    monkeypatch.setattr(main.asyncio, "sleep", record_sleep)
+
+    with caplog.at_level("INFO", logger=main.__name__):
+        response = client.post(
+            "/api/ask",
+            json={
+                "question": "Summarize performance",
+                "market": "China",
+                "analysis": {"kpis": {"total_revenue": 500}},
+            },
+        )
+
+    assert response.status_code == 200
+    assert response.json() == {"answer": "Grounded response"}
+    assert models == [
+        main.DEFAULT_GEMINI_MODEL,
+        main.ASK_FREE_FALLBACK_MODEL,
+        main.ASK_FREE_FALLBACK_MODEL,
+    ]
+    assert delays == [
+        main.ASK_MODEL_FAILOVER_DELAY_SECONDS,
+        main.ASK_FALLBACK_RETRY_DELAY_SECONDS,
+    ]
+    assert "Ask LLM fallback succeeded" in caplog.text
 
 
 def test_ask_uses_bounded_gemini_timeout_without_retries(monkeypatch):
