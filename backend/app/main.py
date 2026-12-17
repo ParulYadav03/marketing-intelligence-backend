@@ -178,10 +178,13 @@ USER QUESTION:
 
 INSTRUCTIONS:
 - Interpret the provided analysis only; do not recalculate KPIs or derive new metrics.
-- Only use numbers from the PROVIDED analysis JSON. Do NOT mix totals with campaign/channel numbers.
+- Use ONLY numbers from the PROVIDED analysis JSON. Do NOT recalculate, estimate, or round differently.
+- Keep scopes separate: channel numbers belong only to that named channel; campaign numbers belong only to that named campaign; totals belong only to totals.
+- Treat comparison deltas as their own scope and use only precomputed comparison delta values.
+- Label every numeric claim with its scope, such as "Total Revenue: X" or "Google Ads channel revenue: Y". Never state an unscoped number.
 - When you say "Campaign X spent $Y", $Y MUST equal campaign_breakdown for X, field spend.
 - When you say "Total spend is $Y", $Y MUST equal kpis.total_spend.
-- If a number is not present for that exact entity and field, say "Not available in provided data"; do not guess.
+- If a number is not present for that exact entity and field, say "Not available in provided data"; do not guess or reuse a similar channel/campaign/total value.
 - Identify the source path for every numeric claim, for example "(source: campaign_breakdown[1].spend)".
 - Use conversation history to understand references in the current question, but verify claims against the supplied analysis.
 - Treat the current analysis as belonging to the selected market. Use previous market analysis only for explicit cross-market comparisons.
@@ -197,7 +200,9 @@ _ASK_FIELD_ALIASES = {
     "spend": {"spend", "totalspend", "investment", "cost"},
     "revenue": {"revenue", "totalrevenue", "sales"},
     "roi": {"roi", "returnoninvestment"},
+    "roas": {"roas", "returnonadspend"},
     "conversions": {"conversion", "conversions", "totalconversions", "orders"},
+    "conversion_rate": {"conversionrate"},
     "clicks": {"click", "clicks", "totalclicks"},
     "impressions": {"impression", "impressions", "totalimpressions"},
     "ctr": {"ctr", "clickthroughrate"},
@@ -211,8 +216,10 @@ _ASK_FIELD_ALIASES = {
 _ASK_FIELD_PATTERNS = (
     (re.compile(r"\bcost\s+per\s+(?:conversion|acquisition)\b|\bcpa\b", re.I), "cost_per_conversion"),
     (re.compile(r"\bcost\s+per\s+click\b|\bcpc\b", re.I), "cpc"),
+    (re.compile(r"\bconversion\s+rate\b", re.I), "conversion_rate"),
     (re.compile(r"\bclick[\s-]*through\s+rate\b|\bctr\b", re.I), "ctr"),
     (re.compile(r"\breturn\s+on\s+investment\b|\broi\b", re.I), "roi"),
+    (re.compile(r"\breturn\s+on\s+ad\s+spend\b|\broas\b", re.I), "roas"),
     (re.compile(r"\b(?:spend|spent|spending|investment|costs?)\b", re.I), "spend"),
     (re.compile(r"\b(?:revenue|sales|returned)\b", re.I), "revenue"),
     (re.compile(r"\b(?:conversions?|orders?)\b", re.I), "conversions"),
@@ -222,6 +229,11 @@ _ASK_FIELD_PATTERNS = (
 _ASK_NUMBER_PATTERN = re.compile(
     r"(?<![\w/])(?P<number>[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)%?"
 )
+_ASK_TOTAL_SCOPE_PATTERN = re.compile(
+    r"\b(?:total|overall|combined|across\s+all)\b",
+    re.I,
+)
+_ASK_DELTA_SCOPE_PATTERN = re.compile(r"\b(?:delta|difference|change)\b", re.I)
 _ASK_SOURCE_PATH_PATTERN = re.compile(
     r"\b(?:campaign_breakdown|channel_breakdown|daily_trend|kpis)"
     r"\s*\[\s*\d+\s*\](?:\.[A-Za-z_]\w*)?",
@@ -275,6 +287,7 @@ def _ask_evidence(analysis: dict[str, Any], compare_data: dict[str, Any] | None 
 
     totals: list[tuple[str, dict[str, float]]] = []
     entities: list[tuple[str, str, dict[str, float]]] = []
+    deltas: list[dict[str, float]] = []
     campaign_keys = {
         "campaignbreakdown", "campaigns", "topcampaigns", "campaigndata",
     }
@@ -287,13 +300,34 @@ def _ask_evidence(analysis: dict[str, Any], compare_data: dict[str, Any] | None 
         market = source.get("market") if isinstance(source, dict) else None
         if source_name != "analysis" and not market:
             market = source_name
+        delta_totals = (
+            source.get("delta_totals", [])
+            if isinstance(source, dict)
+            else []
+        )
+        delta_total_ids = {
+            id(item) for item in delta_totals if isinstance(item, dict)
+        } if isinstance(delta_totals, list) else set()
 
         source_totals: list[tuple[str, dict[str, float]]] = []
         for item in objects:
+            if id(item) in delta_total_ids:
+                delta_fields = _numeric_ask_fields(item.get("kpis"))
+                if delta_fields:
+                    deltas.append(delta_fields)
+                continue
+
             kpis = item.get("kpis")
             fields = _numeric_ask_fields(kpis)
             if fields:
-                source_totals.append((str(market or source_name), fields))
+                item_market = (
+                    item.get("market")
+                    if isinstance(item.get("market"), str) and item.get("market").strip()
+                    else market
+                )
+                source_totals.append((str(item_market or source_name), fields))
+                if isinstance(item_market, str) and item_market.strip():
+                    entities.append(("market", item_market, fields))
             if item is source:
                 fields = _numeric_ask_fields(item)
                 if fields:
@@ -325,12 +359,28 @@ def _ask_evidence(analysis: dict[str, Any], compare_data: dict[str, Any] | None 
                         entities.append((entity_type, name, fields))
 
         totals.extend(source_totals)
+        comparison = source.get("comparison") if isinstance(source, dict) else None
+        comparison_deltas = (
+            comparison.get("deltas", [])
+            if isinstance(comparison, dict)
+            else []
+        )
+        if isinstance(comparison_deltas, list):
+            for delta in comparison_deltas:
+                if not isinstance(delta, dict):
+                    continue
+                metric = delta.get("metric")
+                value = delta.get("deltaValue")
+                if metric is not None and value is not None:
+                    fields = _numeric_ask_fields({str(metric): value})
+                    if fields:
+                        deltas.append(fields)
         if isinstance(market, str) and market.strip():
-            for _name, fields in source_totals:
-                if _name == str(market) and fields:
+            for total_scope, fields in source_totals:
+                if total_scope == str(market) and fields:
                     entities.append(("market", str(market), fields))
 
-    return totals, entities
+    return totals, entities, deltas
 
 
 def _ask_metric_near_number(text: str, start: int, end: int) -> str | None:
@@ -353,13 +403,27 @@ def _number_matches_ask_value(number: float, expected: float) -> bool:
     )
 
 
+def _ask_scope_distance(
+    text: str,
+    start: int,
+    pattern: re.Pattern[str],
+) -> int | None:
+    matches = [
+        match for match in pattern.finditer(text)
+        if match.end() <= start
+    ]
+    if not matches:
+        return None
+    return min(start - match.end() for match in matches)
+
+
 def _find_unverified_ask_numbers(
     answer: str,
     analysis: dict[str, Any],
     compare_data: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Validate each numeric claim against the named entity and metric in the analysis."""
-    totals, entities = _ask_evidence(analysis, compare_data)
+    totals, entities, deltas = _ask_evidence(analysis, compare_data)
     text = _ASK_SOURCE_PATH_PATTERN.sub("", answer)
     text = re.sub(r"(^|\n)\s*\d+[.)]\s+", r"\1", text)
     mismatches = []
@@ -378,10 +442,11 @@ def _find_unverified_ask_numbers(
                 continue
 
             entity_matches = []
+            number_is_entity_name = False
             for entity_type, name, values in entities:
                 for name_match in re.finditer(re.escape(name), sentence, re.I):
-                    if name_match.start() <= match.start() < name_match.end():
-                        entity_matches = []
+                    if name_match.start() <= match.start() and match.end() <= name_match.end():
+                        number_is_entity_name = True
                         break
                     distance = max(
                         match.start() - name_match.end(),
@@ -391,15 +456,71 @@ def _find_unverified_ask_numbers(
                     entity_matches.append(
                         (distance, entity_type, name, values, name_match.start())
                     )
+            if number_is_entity_name:
+                continue
             nearest_entity = min(
                 entity_matches,
                 key=lambda entity_match: entity_match[0],
                 default=None,
             )
             field = _ask_metric_near_number(sentence, match.start(), match.end())
+            scope_matches = []
+            for scope_type, pattern in (
+                ("total", _ASK_TOTAL_SCOPE_PATTERN),
+                ("delta", _ASK_DELTA_SCOPE_PATTERN),
+            ):
+                distance = _ask_scope_distance(sentence, match.start(), pattern)
+                if distance is not None:
+                    scope_matches.append((scope_type, distance))
+            nearest_scope = min(scope_matches, key=lambda scope: scope[1], default=None)
+            if nearest_scope and (
+                nearest_entity is None or nearest_scope[1] < nearest_entity[0]
+            ):
+                scope_type = nearest_scope[0]
+                scope_records = deltas if scope_type == "delta" else [
+                    record[1] for record in totals
+                ]
+                if (
+                    scope_type == "total"
+                    and nearest_entity
+                    and nearest_entity[1] == "market"
+                ):
+                    market_name = nearest_entity[2]
+                    scope_records = [
+                        fields for source, fields in totals if source == market_name
+                    ]
+                expected_values = sorted(
+                    {
+                        record[field]
+                        for record in scope_records
+                        if field and field in record
+                    }
+                )
+                if not any(
+                    _number_matches_ask_value(number, expected)
+                    for expected in expected_values
+                ):
+                    mismatches.append(
+                        {
+                            "token": number_text,
+                            "value": number,
+                            "entity": (
+                                "comparison delta"
+                                if scope_type == "delta"
+                                else "analysis total"
+                            ),
+                            "entity_type": scope_type,
+                            "field": field,
+                            "expected": expected_values,
+                            "claim": sentence.strip()[:240],
+                        }
+                    )
+                continue
 
             if nearest_entity:
-                _distance, entity_type, entity_name, values, _position = nearest_entity
+                entity_type = nearest_entity[1]
+                entity_name = nearest_entity[2]
+                values = nearest_entity[3]
                 expected = values.get(field) if field else None
                 is_grounded = (
                     expected is not None
@@ -413,24 +534,45 @@ def _find_unverified_ask_numbers(
                             "entity": entity_name,
                             "entity_type": entity_type,
                             "field": field,
+                            "expected": expected,
+                            "claim": sentence.strip()[:240],
                         }
                     )
                 continue
 
-            if re.search(r"\b(?:campaign|channel)\b", sentence, re.I):
+            entity_type_match = re.search(r"\b(campaign|channel)\b", sentence, re.I)
+            if entity_type_match:
+                entity_type = entity_type_match.group(1).casefold()
+                expected_values = sorted(
+                    {
+                        entity[2][field]
+                        for entity in entities
+                        if entity[0] == entity_type and field and field in entity[2]
+                    }
+                )
                 mismatches.append(
                     {
                         "token": number_text,
                         "value": number,
-                        "entity": "unspecified campaign or channel",
+                        "entity": f"unspecified {entity_type}",
+                        "entity_type": entity_type,
                         "field": field,
+                        "expected": expected_values,
+                        "claim": sentence.strip()[:240],
                     }
                 )
                 continue
 
-            is_grounded = bool(field) and any(
-                field in values and _number_matches_ask_value(number, values[field])
-                for _source, values in totals
+            expected_values = sorted(
+                {
+                    record[field]
+                    for record in totals
+                    if field and field in record[1]
+                }
+            )
+            is_grounded = any(
+                _number_matches_ask_value(number, expected)
+                for expected in expected_values
             )
             if not is_grounded:
                 mismatches.append(
@@ -438,10 +580,199 @@ def _find_unverified_ask_numbers(
                         "token": number_text,
                         "value": number,
                         "entity": "analysis total",
+                        "entity_type": "total",
                         "field": field,
+                        "expected": expected_values,
+                        "claim": sentence.strip()[:240],
                     }
                 )
     return mismatches
+
+
+def _ask_mismatch_details(mismatches: list[dict[str, Any]]) -> str:
+    return json.dumps(
+        [
+            {
+                "claim": mismatch.get("claim"),
+                "entity": mismatch.get("entity"),
+                "entity_type": mismatch.get("entity_type"),
+                "field": mismatch.get("field"),
+                "actual": mismatch.get("value"),
+                "expected": mismatch.get("expected"),
+            }
+            for mismatch in mismatches[:10]
+        ],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+
+
+def _format_ask_fallback_value(value: float) -> str:
+    if value.is_integer():
+        return str(int(value))
+    return str(value)
+
+
+def _ask_fallback_entity_claims(
+    entity_type: str,
+    name: str,
+    fields: dict[str, float],
+) -> list[str]:
+    labels = {
+        "spend": "Spend",
+        "revenue": "Revenue",
+        "roi": "ROI",
+        "roas": "ROAS",
+        "conversions": "Conversions",
+        "conversion_rate": "Conversion rate",
+        "clicks": "Clicks",
+        "impressions": "Impressions",
+        "cpc": "CPC",
+        "cost_per_conversion": "Cost per conversion",
+        "ctr": "CTR",
+    }
+    return [
+        f"{entity_type.title()} {name} {labels[field]}: "
+        f"{_format_ask_fallback_value(value)}"
+        f"{'%' if field in {'roi', 'conversion_rate', 'ctr'} else ''}."
+        for field, value in fields.items()
+        if field in labels
+    ]
+
+
+def _build_deterministic_ask_fallback(
+    question: str,
+    analysis: dict[str, Any],
+    compare_data: dict[str, Any] | None = None,
+    market: str | None = None,
+) -> str | None:
+    if not isinstance(analysis, dict):
+        return None
+
+    comparison = analysis.get("comparison")
+    if isinstance(comparison, dict):
+        entries = comparison.get("entries")
+        entries_by_id = {
+            str(entry.get("id")): str(entry.get("market"))
+            for entry in entries
+            if isinstance(entry, dict) and entry.get("id") and entry.get("market")
+        } if isinstance(entries, list) else {}
+        lines = ["Deterministic comparison fallback based on supplied data."]
+        overall_winner = comparison.get("overallWinner")
+        if overall_winner == "tie" or comparison.get("status") == "tie":
+            lines.append("Overall comparison result: tie.")
+        elif overall_winner is not None:
+            winner_market = entries_by_id.get(str(overall_winner))
+            if winner_market:
+                lines.append(f"Overall winner: {winner_market}.")
+        elif comparison.get("status") == "cannot_determine":
+            lines.append("Overall winner cannot be determined from the provided data.")
+
+        metric_winners = comparison.get("metricWinners")
+        if isinstance(metric_winners, dict):
+            for metric, winner_id in metric_winners.items():
+                if winner_id == "tie":
+                    lines.append(f"Winner for {metric}: tie.")
+                elif winner_id is not None and str(winner_id) in entries_by_id:
+                    lines.append(
+                        f"Winner for {metric}: {entries_by_id[str(winner_id)]}."
+                    )
+
+        deltas = comparison.get("deltas")
+        if isinstance(deltas, list):
+            for delta in deltas:
+                if not isinstance(delta, dict):
+                    continue
+                label = delta.get("label") or delta.get("metric")
+                value = delta.get("deltaValue")
+                if (
+                    label
+                    and isinstance(value, (int, float))
+                    and not isinstance(value, bool)
+                ):
+                    lines.append(
+                        f"Comparison {label} delta: "
+                        f"{_format_ask_fallback_value(float(value))}."
+                    )
+
+        _, entities, _ = _ask_evidence(analysis, compare_data)
+        seen_entities = set()
+        for entity_type in ("campaign", "channel"):
+            for candidate_type, name, fields in entities:
+                if candidate_type != entity_type or (entity_type, name) in seen_entities:
+                    continue
+                seen_entities.add((entity_type, name))
+                lines.extend(_ask_fallback_entity_claims(entity_type, name, fields))
+                if len(seen_entities) >= 4:
+                    break
+        if len(lines) > 1:
+            return "\n".join(lines)
+
+    totals, entities, _ = _ask_evidence(analysis, compare_data)
+    if not totals and not entities:
+        return None
+
+    lines = [
+        "I couldn't verify the generated numeric claims. "
+        "Verified values from the supplied analysis:"
+    ]
+    seen_totals = set()
+    for scope_name, fields in totals:
+        key = (scope_name, tuple(sorted(fields.items())))
+        if key in seen_totals:
+            continue
+        seen_totals.add(key)
+        for field, value in fields.items():
+            total_scope = (
+                scope_name
+                if scope_name not in {"analysis", "comparison"}
+                else market or "selected market"
+            )
+            lines.append(
+                f"Total {field.replace('_', ' ').title()} for {total_scope}: "
+                f"{_format_ask_fallback_value(value)}."
+            )
+        if len(seen_totals) >= 2:
+            break
+
+    question_lower = question.casefold()
+    requested_entity_type = (
+        "campaign"
+        if re.search(r"\bcampaign", question_lower)
+        else "channel"
+        if re.search(r"\bchannel", question_lower)
+        else None
+    )
+    entity_candidates = [
+        entity for entity in entities
+        if entity[0] in {"campaign", "channel"}
+        and (requested_entity_type is None or entity[0] == requested_entity_type)
+    ]
+    wants_attention = bool(
+        re.search(r"\b(attention|worst|underperform\w*|inefficien\w*)\b", question_lower)
+    )
+    if wants_attention and requested_entity_type:
+        with_roi = [
+            entity for entity in entity_candidates if "roi" in entity[2]
+        ]
+        if with_roi:
+            lowest_roi = min(with_roi, key=lambda entity: entity[2]["roi"])
+            entity_candidates = [lowest_roi]
+            lines.append(
+                f"Lowest recorded {requested_entity_type} ROI in the provided data: "
+                f"{lowest_roi[1]}."
+            )
+
+    seen_entities = set()
+    for entity_type, name, fields in entity_candidates:
+        if (entity_type, name) in seen_entities:
+            continue
+        seen_entities.add((entity_type, name))
+        lines.extend(_ask_fallback_entity_claims(entity_type, name, fields))
+        if len(seen_entities) >= 3:
+            break
+
+    return "\n".join(lines) if len(lines) > 1 else None
 
 
 def _call_gemini_for_answer(prompt: str, model_name: str | None = None) -> str:
@@ -639,16 +970,34 @@ async def ask(payload: AskRequest, request: Request):
             payload.compare_data,
         )
         if mismatches:
+            mismatch_fields_for_retry = sorted(
+                {mismatch.get("field") or "unmapped" for mismatch in mismatches}
+            )
+            mismatch_entity_types_for_retry = sorted(
+                {mismatch.get("entity_type") or "unmapped" for mismatch in mismatches}
+            )
+            logger.warning(
+                "Ask AI numeric claims failed validation; retrying "
+                "request_id=%s claims=%d mismatch_fields=%s "
+                "mismatch_entity_types=%s mismatch_details=%s",
+                request_id,
+                len(mismatches),
+                ",".join(mismatch_fields_for_retry),
+                ",".join(mismatch_entity_types_for_retry),
+                _ask_mismatch_details(mismatches),
+            )
             retry_prompt = (
                 f"{prompt}\n\n"
-                "Your previous draft contained numeric claims that failed validation. "
-                "Do not repeat or rephrase these claims:\n"
+                "Your previous answer had wrong or unscoped numbers for "
+                f"{', '.join(mismatch_fields_for_retry)}. Correct these claims using "
+                "ONLY the exact entity and field values in the provided JSON. "
+                "Do not repeat or rephrase these failed claims:\n"
                 f"{json.dumps(mismatches, ensure_ascii=False)}\n"
-                "Answer the user's question using only values tied to the exact "
-                "entity and metric in the supplied analysis. Do not calculate, "
-                "estimate, compare, or infer numeric values. If a requested fact "
-                "cannot be supported, say 'Not available in provided data'. "
-                "Every numeric claim must include its source path."
+                "Keep channel, campaign, market, total, and comparison-delta values separate. "
+                "Do not calculate, estimate, compare, or infer numeric values. "
+                "If a requested fact cannot be supported, say 'Not available in "
+                "provided data'. Label every number with its entity scope and "
+                "include its source path."
             )
             answer = await request_answer(retry_prompt)
             mismatches = _find_unverified_ask_numbers(
@@ -657,28 +1006,86 @@ async def ask(payload: AskRequest, request: Request):
                 payload.compare_data,
             )
         if mismatches:
-            mismatch_fields = sorted(
-                {mismatch.get("field") or "unmapped" for mismatch in mismatches}
+            rejected_mismatches = mismatches
+            deterministic_answer = _build_deterministic_ask_fallback(
+                payload.question.strip(),
+                analysis,
+                payload.compare_data,
+                payload.market.strip(),
             )
-            mismatch_entity_types = sorted(
-                {mismatch.get("entity_type") or "total" for mismatch in mismatches}
-            )
-            logger.warning(
-                "Ask AI response rejected request_id=%s payload_size_bytes=%d "
-                "prompt_size_bytes=%d llm_latency_ms=%d llm_error_code=response_validation "
-                "claims=%d mismatch_fields=%s mismatch_entity_types=%s",
-                request_id,
-                payload_size,
-                prompt_size,
-                total_llm_latency_ms,
-                len(mismatches),
-                ",".join(mismatch_fields),
-                ",".join(mismatch_entity_types),
-            )
-            return _ask_error(
-                "response_validation",
-                request_id,
-            )
+            if deterministic_answer:
+                fallback_mismatches = _find_unverified_ask_numbers(
+                    deterministic_answer,
+                    analysis,
+                    payload.compare_data,
+                )
+                if not fallback_mismatches:
+                    logger.warning(
+                        "Ask AI response rejected; using deterministic fallback "
+                        "request_id=%s claims=%d mismatch_fields=%s "
+                        "mismatch_entity_types=%s mismatch_details=%s",
+                        request_id,
+                        len(rejected_mismatches),
+                        ",".join(
+                            sorted(
+                                {
+                                    item.get("field") or "unmapped"
+                                    for item in rejected_mismatches
+                                }
+                            )
+                        ),
+                        ",".join(
+                            sorted(
+                                {
+                                    item.get("entity_type") or "unmapped"
+                                    for item in rejected_mismatches
+                                }
+                            )
+                        ),
+                        _ask_mismatch_details(rejected_mismatches),
+                    )
+                    answer = deterministic_answer
+                    mismatches = []
+                else:
+                    logger.error(
+                        "Ask deterministic fallback failed validation "
+                        "request_id=%s claims=%d original_rejected_claims=%s "
+                        "fallback_rejected_claims=%s",
+                        request_id,
+                        len(fallback_mismatches),
+                        _ask_mismatch_details(rejected_mismatches),
+                        _ask_mismatch_details(fallback_mismatches),
+                    )
+                    mismatches = fallback_mismatches
+            if mismatches:
+                mismatch_fields = sorted(
+                    {mismatch.get("field") or "unmapped" for mismatch in mismatches}
+                )
+                mismatch_entity_types = sorted(
+                    {
+                        mismatch.get("entity_type") or "unmapped"
+                        for mismatch in mismatches
+                    }
+                )
+                logger.warning(
+                    "Ask AI response rejected request_id=%s payload_size_bytes=%d "
+                    "prompt_size_bytes=%d llm_latency_ms=%d "
+                    "llm_error_code=response_validation claims=%d "
+                    "mismatch_fields=%s mismatch_entity_types=%s "
+                    "mismatch_details=%s",
+                    request_id,
+                    payload_size,
+                    prompt_size,
+                    total_llm_latency_ms,
+                    len(mismatches),
+                    ",".join(mismatch_fields),
+                    ",".join(mismatch_entity_types),
+                    _ask_mismatch_details(mismatches),
+                )
+                return _ask_error(
+                    "response_validation",
+                    request_id,
+                )
         logger.info(
             "Ask request completed request_id=%s payload_size_bytes=%d "
             "prompt_size_bytes=%d llm_latency_ms=%d",

@@ -216,6 +216,41 @@ def test_ask_numeric_validation_handles_campaign_and_total_in_one_answer():
     ) == []
 
 
+def test_ask_numeric_validation_separates_channel_values_from_totals():
+    analysis = {
+        "kpis": {
+            "total_spend": 2750,
+            "total_revenue": 12900,
+            "total_conversions": 285,
+            "roi": 369.09,
+        },
+        "channel_breakdown": [
+            {
+                "channel": "Google Ads",
+                "spend": 1550,
+                "revenue": 7500,
+                "conversions": 165,
+                "roi": 383.87,
+            }
+        ],
+    }
+
+    answer = (
+        "Google Ads spend: 1550, while total spend: 2750. "
+        "Google Ads conversions: 165, while total conversions: 285. "
+        "Google Ads ROI: 383.87%, while total ROI: 369.09%."
+    )
+    assert main._find_unverified_ask_numbers(answer, analysis) == []
+
+    mismatches = main._find_unverified_ask_numbers(
+        "Google Ads conversions: 165, while total conversions: 165.",
+        analysis,
+    )
+    assert len(mismatches) == 1
+    assert mismatches[0]["entity_type"] == "total"
+    assert mismatches[0]["expected"] == [285.0]
+
+
 def test_ask_retries_once_when_numeric_attribution_is_invalid(monkeypatch):
     answers = iter(
         [
@@ -252,12 +287,12 @@ def test_ask_retries_once_when_numeric_attribution_is_invalid(monkeypatch):
     assert response.status_code == 200
     assert response.json()["answer"].startswith("Gift Set Retargeting spent $200")
     assert len(prompts) == 2
-    assert "previous draft contained numeric claims" in prompts[1].lower()
+    assert "previous answer had wrong or unscoped numbers" in prompts[1].lower()
     assert '"token": "300"' in prompts[1]
     assert '"field": "spend"' in prompts[1]
 
 
-def test_ask_rejects_answer_if_retry_still_misattributed(monkeypatch):
+def test_ask_uses_deterministic_fallback_if_retry_still_misattributed(monkeypatch):
     answers = iter(
         [
             "Gift Set Retargeting spent $300.",
@@ -288,12 +323,131 @@ def test_ask_rejects_answer_if_retry_still_misattributed(monkeypatch):
         },
     )
 
-    assert response.status_code == 503
-    assert response.json() == {
-        "error": "AI service temporarily unavailable",
-        "retryable": True,
-        "reason": "response_validation",
-    }
+    assert response.status_code == 200
+    answer = response.json()["answer"]
+    assert "Campaign Gift Set Retargeting Spend: 200." in answer
+    assert "Total Spend for China: 300." in answer
+
+
+def test_ask_wrong_roi_retries_then_returns_grounded_fallback(monkeypatch, caplog):
+    answers = iter(
+        [
+            "Spring Sale ROI: 100%.",
+            "Spring Sale ROI: 100%.",
+        ]
+    )
+    prompts = []
+
+    def generate_answer(prompt, model_name=None):
+        prompts.append(prompt)
+        return next(answers)
+
+    async def run_in_threadpool(function, prompt):
+        return function(prompt)
+
+    monkeypatch.setattr(main, "_call_gemini_for_answer", generate_answer)
+    monkeypatch.setattr(main, "run_in_threadpool", run_in_threadpool)
+
+    with caplog.at_level("WARNING", logger=main.__name__):
+        response = client.post(
+            "/api/ask",
+            json={
+                "question": "Which campaign needs attention?",
+                "market": "China",
+                "analysis": {
+                    "campaign_breakdown": [
+                        {
+                            "campaign": "Spring Sale",
+                            "spend": 2150,
+                            "revenue": 9700,
+                            "roi": 351.16,
+                            "conversions": 165,
+                        },
+                        {
+                            "campaign": "Brand Search",
+                            "spend": 600,
+                            "revenue": 3200,
+                            "roi": 433.33,
+                            "conversions": 120,
+                        },
+                    ],
+                },
+            },
+        )
+
+    assert response.status_code == 200
+    answer = response.json()["answer"]
+    assert "Lowest recorded campaign ROI in the provided data: Spring Sale." in answer
+    assert "Campaign Spring Sale ROI: 351.16%." in answer
+    assert len(prompts) == 2
+    assert '"expected":351.16' in caplog.text
+    assert '"actual":100.0' in caplog.text
+    assert "using deterministic fallback" in caplog.text
+
+
+def test_ask_comparison_fallback_keeps_tie_and_precomputed_delta(monkeypatch):
+    answers = iter(
+        [
+            "The ROI delta is 1%.",
+            "The ROI delta is 1%.",
+        ]
+    )
+
+    def generate_answer(_prompt, model_name=None):
+        return next(answers)
+
+    async def run_in_threadpool(function, prompt):
+        return function(prompt)
+
+    monkeypatch.setattr(main, "_call_gemini_for_answer", generate_answer)
+    monkeypatch.setattr(main, "run_in_threadpool", run_in_threadpool)
+    response = client.post(
+        "/api/ask",
+        json={
+            "question": "Compare the selected markets",
+            "market": "China vs Chile",
+            "analysis": {
+                "comparison": {
+                    "status": "tie",
+                    "overallWinner": "tie",
+                    "metricWinners": {"roi": "tie"},
+                    "entries": [
+                        {"id": "china", "market": "China", "kpis": {"roi": 100}},
+                        {"id": "chile", "market": "Chile", "kpis": {"roi": 100}},
+                    ],
+                    "deltas": [
+                        {"metric": "roi", "label": "ROI", "deltaValue": 0}
+                    ],
+                },
+                "delta_totals": [{"kpis": {"roi": 0}}],
+                "campaign_breakdown": [
+                    {
+                        "campaign": "Spring Sale",
+                        "spend": 200,
+                        "revenue": 500,
+                        "roi": 150,
+                    }
+                ],
+                "channel_breakdown": [
+                    {
+                        "channel": "Google Ads",
+                        "spend": 200,
+                        "revenue": 500,
+                        "roi": 150,
+                        "conversions": 10,
+                    }
+                ],
+            },
+        },
+    )
+
+    assert response.status_code == 200
+    answer = response.json()["answer"]
+    assert "Overall comparison result: tie." in answer
+    assert "Winner for roi: tie." in answer
+    assert "Comparison ROI delta: 0." in answer
+    assert "Campaign Spring Sale ROI: 150%." in answer
+    assert "Channel Google Ads Conversions: 10." in answer
 
 
 @pytest.mark.parametrize(
