@@ -1,11 +1,14 @@
+import asyncio
 import json
 import logging
 import os
 import re
+import time
+import uuid
 from typing import Any, Literal, Optional
 
 from dotenv import load_dotenv
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
@@ -27,6 +30,8 @@ except ImportError:  # pragma: no cover - surfaced as a service error at runtime
 
 logger = logging.getLogger(__name__)
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
+ASK_PROVIDER_TIMEOUT_MS = 10_000
+ASK_TOTAL_TIMEOUT_SECONDS = 24
 
 app = FastAPI(title="Marketing Intelligence Backend")
 
@@ -73,8 +78,37 @@ class AskRequest(BaseModel):
     compare_data: Optional[dict[str, Any]] = None
 
 
-def _ask_error(message: str, status_code: int = 503) -> JSONResponse:
-    return JSONResponse(status_code=status_code, content={"error": message})
+def _ask_error(reason: str, request_id: str) -> JSONResponse:
+    return JSONResponse(
+        status_code=503,
+        content={
+            "error": "AI service temporarily unavailable",
+            "retryable": True,
+            "reason": reason,
+        },
+        headers={"X-Request-ID": request_id},
+    )
+
+
+def _ask_failure_reason(error: Exception) -> str:
+    status_code = getattr(error, "code", None) or getattr(error, "status_code", None)
+    try:
+        status_code = int(status_code)
+    except (TypeError, ValueError):
+        status_code = None
+
+    error_name = type(error).__name__.casefold()
+    error_message = str(error).casefold()
+    if (
+        isinstance(error, TimeoutError)
+        or "timeout" in error_name
+        or "timed out" in error_message
+        or status_code in {408, 504}
+    ):
+        return "llm_timeout"
+    if status_code == 429 or "quota" in error_message or "resource_exhausted" in error_message:
+        return "llm_quota"
+    return "llm_provider_error"
 
 
 def _build_ask_prompt(
@@ -395,7 +429,13 @@ def _call_gemini_for_answer(prompt: str) -> str:
     if genai is None:
         raise RuntimeError("The Google Gen AI package is not installed")
 
-    client = genai.Client(api_key=api_key)
+    client = genai.Client(
+        api_key=api_key,
+        http_options=genai.types.HttpOptions(
+            timeout=ASK_PROVIDER_TIMEOUT_MS,
+            retry_options=genai.types.HttpRetryOptions(attempts=1),
+        ),
+    )
     response = client.interactions.create(
         model=os.getenv("GEMINI_MODEL") or DEFAULT_GEMINI_MODEL,
         input=prompt,
@@ -407,7 +447,67 @@ def _call_gemini_for_answer(prompt: str) -> str:
 
 
 @app.post("/api/ask")
-async def ask(payload: AskRequest):
+async def ask(payload: AskRequest, request: Request):
+    request_id = request.headers.get("x-request-id", "")
+    if not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", request_id):
+        request_id = uuid.uuid4().hex
+
+    request_started = time.perf_counter()
+    serialized_payload = json.dumps(
+        payload.model_dump(mode="json"),
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    payload_size = len(serialized_payload.encode("utf-8"))
+    prompt_size = 0
+    total_llm_latency_ms = 0
+    deadline = request_started + ASK_TOTAL_TIMEOUT_SECONDS
+    failure_logged = False
+
+    async def request_answer(prompt: str) -> str:
+        nonlocal failure_logged, prompt_size, total_llm_latency_ms
+        prompt_size = len(prompt.encode("utf-8"))
+        llm_started = time.perf_counter()
+        try:
+            remaining = deadline - llm_started
+            if remaining <= 0:
+                raise TimeoutError("Ask request deadline exceeded")
+            answer = await asyncio.wait_for(
+                run_in_threadpool(_call_gemini_for_answer, prompt),
+                timeout=remaining,
+            )
+        except Exception as exc:
+            llm_latency_ms = round((time.perf_counter() - llm_started) * 1000)
+            total_llm_latency_ms += llm_latency_ms
+            error_code = (
+                getattr(exc, "code", None)
+                or getattr(exc, "status_code", None)
+                or type(exc).__name__
+            )
+            logger.exception(
+                "Ask LLM call failed request_id=%s payload_size_bytes=%d "
+                "prompt_size_bytes=%d llm_latency_ms=%d llm_error_code=%s",
+                request_id,
+                payload_size,
+                prompt_size,
+                llm_latency_ms,
+                error_code,
+            )
+            failure_logged = True
+            raise
+
+        llm_latency_ms = round((time.perf_counter() - llm_started) * 1000)
+        total_llm_latency_ms += llm_latency_ms
+        logger.info(
+            "Ask LLM call completed request_id=%s payload_size_bytes=%d "
+            "prompt_size_bytes=%d llm_latency_ms=%d",
+            request_id,
+            payload_size,
+            prompt_size,
+            llm_latency_ms,
+        )
+        return answer
+
     try:
         analysis = payload.analysis or payload.context or {}
         prompt = _build_ask_prompt(
@@ -417,7 +517,7 @@ async def ask(payload: AskRequest):
             history=payload.history,
             compare_data=payload.compare_data,
         )
-        answer = await run_in_threadpool(_call_gemini_for_answer, prompt)
+        answer = await request_answer(prompt)
         mismatches = _find_unverified_ask_numbers(
             answer,
             analysis,
@@ -432,7 +532,7 @@ async def ask(payload: AskRequest):
                 "value match the provided JSON; otherwise say 'Not available in "
                 "provided data'. Every number must include its source path."
             )
-            answer = await run_in_threadpool(_call_gemini_for_answer, retry_prompt)
+            answer = await request_answer(retry_prompt)
             mismatches = _find_unverified_ask_numbers(
                 answer,
                 analysis,
@@ -440,17 +540,45 @@ async def ask(payload: AskRequest):
             )
         if mismatches:
             logger.warning(
-                "Ask AI response rejected after numeric attribution validation (%d claim(s))",
+                "Ask AI response rejected request_id=%s payload_size_bytes=%d "
+                "prompt_size_bytes=%d llm_latency_ms=%d llm_error_code=response_validation "
+                "(%d claim(s))",
+                request_id,
+                payload_size,
+                prompt_size,
+                total_llm_latency_ms,
                 len(mismatches),
             )
             return _ask_error(
-                "AI response could not be verified against the provided data. Please retry.",
-                status_code=502,
+                "llm_provider_error",
+                request_id,
             )
-        return {"answer": answer}
-    except Exception:
-        logger.exception("AI ask request failed")
-        return _ask_error("AI unavailable, please try again", status_code=503)
+        logger.info(
+            "Ask request completed request_id=%s payload_size_bytes=%d "
+            "prompt_size_bytes=%d llm_latency_ms=%d",
+            request_id,
+            payload_size,
+            prompt_size,
+            total_llm_latency_ms,
+        )
+        return JSONResponse(
+            content={"answer": answer},
+            headers={"X-Request-ID": request_id},
+        )
+    except Exception as exc:
+        if not failure_logged:
+            logger.exception(
+                "Ask request failed request_id=%s payload_size_bytes=%d "
+                "prompt_size_bytes=%d llm_latency_ms=%d llm_error_code=%s",
+                request_id,
+                payload_size,
+                prompt_size,
+                total_llm_latency_ms,
+                getattr(exc, "code", None)
+                or getattr(exc, "status_code", None)
+                or type(exc).__name__,
+            )
+        return _ask_error(_ask_failure_reason(exc), request_id)
 
 
 @app.get("/health")

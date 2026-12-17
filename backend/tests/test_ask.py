@@ -286,5 +286,74 @@ def test_ask_rejects_answer_if_retry_still_misattributed(monkeypatch):
         },
     )
 
-    assert response.status_code == 502
-    assert "could not be verified" in response.json()["error"]
+    assert response.status_code == 503
+    assert response.json() == {
+        "error": "AI service temporarily unavailable",
+        "retryable": True,
+        "reason": "llm_provider_error",
+    }
+
+
+@pytest.mark.parametrize(
+    ("error", "reason"),
+    [
+        (TimeoutError("provider timed out"), "llm_timeout"),
+        (type("QuotaError", (Exception,), {"code": 429})("quota exceeded"), "llm_quota"),
+    ],
+)
+def test_ask_provider_failures_return_retryable_503_and_log_request_details(
+    monkeypatch,
+    caplog,
+    error,
+    reason,
+):
+    async def fail_in_threadpool(_function, _prompt):
+        raise error
+
+    monkeypatch.setattr(main, "run_in_threadpool", fail_in_threadpool)
+
+    with caplog.at_level("ERROR", logger=main.__name__):
+        response = client.post(
+            "/api/ask",
+            headers={"x-request-id": "ask-request-123"},
+            json={
+                "question": "Compare the results",
+                "market": "China vs Chile",
+                "analysis": {"kpis": {"total_revenue": 500}},
+            },
+        )
+
+    assert response.status_code == 503
+    assert response.json() == {
+        "error": "AI service temporarily unavailable",
+        "retryable": True,
+        "reason": reason,
+    }
+    assert response.headers["x-request-id"] == "ask-request-123"
+    assert "request_id=ask-request-123" in caplog.text
+    assert "payload_size_bytes=" in caplog.text
+    assert "llm_latency_ms=" in caplog.text
+
+
+def test_ask_uses_bounded_gemini_timeout_without_retries(monkeypatch):
+    received = {}
+
+    class FakeInteractions:
+        def create(self, *, model, input):
+            return type("Response", (), {"output_text": "Grounded response"})()
+
+    class FakeClient:
+        interactions = FakeInteractions()
+
+    def create_client(*, api_key, http_options):
+        received["api_key"] = api_key
+        received["http_options"] = http_options
+        return FakeClient()
+
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setattr(main.genai, "Client", create_client)
+
+    assert main._call_gemini_for_answer("prompt") == "Grounded response"
+    assert received["api_key"] == "test-key"
+    assert received["http_options"].timeout == main.ASK_PROVIDER_TIMEOUT_MS
+    assert received["http_options"].retry_options.attempts == 1
