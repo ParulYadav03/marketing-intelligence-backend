@@ -179,6 +179,11 @@ USER QUESTION:
 INSTRUCTIONS:
 - Interpret the provided analysis only; do not recalculate KPIs or derive new metrics.
 - Use ONLY numbers from the PROVIDED analysis JSON. Do NOT recalculate, estimate, or round differently.
+- NEVER compute / derive / average / recompute any ROI / ROAS / CPA / CTR / Revenue / Spend / Impressions. ONLY copy the exact numbers already given in the data blocks below.
+- In Strategic Notes / Recommendations / Insights, do NOT write any new number. If you compare channels, reuse the exact ROI values already listed above; do not recalculate lowest / highest from memory.
+- If a number is not present in the data, write "not available" - do not estimate.
+- BAD: "lowest overall ROI (114.51%)" when the data says Search ROI is 263.44%.
+- GOOD: "Search ROI is 263.44% as given in channel data."
 - Keep scopes separate: channel numbers belong only to that named channel; campaign numbers belong only to that named campaign; totals belong only to totals.
 - Treat comparison deltas as their own scope and use only precomputed comparison delta values.
 - Label every numeric claim with its scope, such as "Total Revenue: X" or "Google Ads channel revenue: Y". Never state an unscoped number.
@@ -1230,6 +1235,83 @@ async def ask(payload: AskRequest, request: Request):
         )
         return answer
 
+    def deterministic_fallback_response(
+        stage: str,
+        error: BaseException,
+    ) -> JSONResponse:
+        try:
+            deterministic_answer = _build_deterministic_ask_fallback(
+                payload.question.strip(),
+                payload.analysis or payload.context or {},
+                payload.compare_data,
+                payload.market.strip(),
+            )
+        except Exception:
+            logger.exception(
+                "Ask deterministic fallback generation failed "
+                "request_id=%s stage=%s",
+                request_id,
+                stage,
+            )
+            deterministic_answer = None
+
+        error_code = _provider_status_code(error) or type(error).__name__
+        if isinstance(error, (TimeoutError, asyncio.TimeoutError)):
+            logger.warning(
+                "Ask LLM timeout, returning deterministic fallback "
+                "request_id=%s stage=%s error_type=%s llm_error_code=%s",
+                request_id,
+                stage,
+                type(error).__name__,
+                error_code,
+            )
+        else:
+            logger.warning(
+                "Ask LLM failure, returning deterministic fallback "
+                "request_id=%s stage=%s error_type=%s llm_error_code=%s",
+                request_id,
+                stage,
+                type(error).__name__,
+                error_code,
+            )
+
+        if deterministic_answer:
+            answer = _clean_ask_answer(deterministic_answer)
+            grounded = True
+            source = "deterministic_fallback"
+        else:
+            logger.error(
+                "Ask deterministic fallback unavailable request_id=%s stage=%s",
+                request_id,
+                stage,
+            )
+            answer = (
+                "The AI request failed, and no verified deterministic insight "
+                "is available from the supplied data."
+            )
+            grounded = False
+            source = "fallback_unavailable"
+
+        return JSONResponse(
+            content={
+                "answer": answer,
+                "grounded": grounded,
+                "source": source,
+            },
+            headers={"X-Request-ID": request_id},
+        )
+
+    async def request_answer_with_fallback(
+        prompt: str,
+        stage: str,
+    ) -> str | JSONResponse:
+        try:
+            return await request_answer(prompt)
+        except asyncio.CancelledError as exc:
+            return deterministic_fallback_response(stage, exc)
+        except Exception as exc:
+            return deterministic_fallback_response(stage, exc)
+
     try:
         analysis = payload.analysis or payload.context or {}
         prompt = _build_ask_prompt(
@@ -1239,7 +1321,9 @@ async def ask(payload: AskRequest, request: Request):
             history=payload.history,
             compare_data=payload.compare_data,
         )
-        answer = await request_answer(prompt)
+        answer = await request_answer_with_fallback(prompt, "initial")
+        if isinstance(answer, JSONResponse):
+            return answer
         mismatches = _find_unverified_ask_numbers(
             answer,
             analysis,
@@ -1275,7 +1359,9 @@ async def ask(payload: AskRequest, request: Request):
                 "provided data'. Label every number with its entity scope and "
                 "include its source path."
             )
-            answer = await request_answer(retry_prompt)
+            answer = await request_answer_with_fallback(retry_prompt, "validator_retry")
+            if isinstance(answer, JSONResponse):
+                return answer
             mismatches = _find_unverified_ask_numbers(
                 answer,
                 analysis,

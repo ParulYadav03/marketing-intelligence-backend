@@ -144,6 +144,9 @@ def test_ask_prompt_includes_only_the_latest_six_history_messages_before_questio
     assert "The Spring Atelier campaign is best." in prompt
     assert "Previous Market Analysis" in prompt
     assert "Chile Discovery" in prompt
+    assert "NEVER compute / derive / average / recompute" in prompt
+    assert "Strategic Notes / Recommendations / Insights" in prompt
+    assert "Search ROI is 263.44% as given in channel data" in prompt
     assert prompt.index("CONVERSATION HISTORY") < prompt.index("USER QUESTION")
     assert prompt.index("The Spring Atelier campaign is best.") < prompt.index("USER QUESTION")
     assert prompt.index("Why is Spring Atelier outperforming?") > prompt.index("USER QUESTION")
@@ -620,7 +623,7 @@ def test_ask_comparison_fallback_keeps_tie_and_precomputed_delta(monkeypatch):
         (type("QuotaError", (Exception,), {"code": 429})("quota exceeded"), "llm_quota"),
     ],
 )
-def test_ask_provider_failures_return_retryable_503_and_log_request_details(
+def test_ask_provider_failures_return_deterministic_fallback_and_log_request_details(
     monkeypatch,
     caplog,
     error,
@@ -635,7 +638,7 @@ def test_ask_provider_failures_return_retryable_503_and_log_request_details(
     monkeypatch.delenv("GEMINI_MODEL", raising=False)
     monkeypatch.setattr(main, "run_in_threadpool", fail_in_threadpool)
 
-    with caplog.at_level("ERROR", logger=main.__name__):
+    with caplog.at_level("WARNING", logger=main.__name__):
         response = client.post(
             "/api/ask",
             headers={"x-request-id": "ask-request-123"},
@@ -646,17 +649,74 @@ def test_ask_provider_failures_return_retryable_503_and_log_request_details(
             },
         )
 
-    assert response.status_code == 503
-    assert response.json() == {
-        "error": "AI service temporarily unavailable",
-        "retryable": True,
-        "reason": reason,
-    }
+    assert response.status_code == 200
+    assert "Total Revenue for China vs Chile: 500." in response.json()["answer"]
+    assert response.json()["grounded"] is True
+    assert response.json()["source"] == "deterministic_fallback"
     assert response.headers["x-request-id"] == "ask-request-123"
     assert "request_id=ask-request-123" in caplog.text
     assert "payload_size_bytes=" in caplog.text
     assert "llm_latency_ms=" in caplog.text
+    if reason == "llm_timeout":
+        assert "Ask LLM timeout, returning deterministic fallback" in caplog.text
+    else:
+        assert "Ask LLM failure, returning deterministic fallback" in caplog.text
     assert len(models) == (2 if reason == "llm_timeout" else 1)
+
+
+def test_ask_validator_retry_timeout_returns_fallback_without_second_validation_retry(
+    monkeypatch,
+    caplog,
+):
+    received_prompts = []
+
+    async def timeout_on_retry(_function, prompt):
+        received_prompts.append(prompt)
+        if len(received_prompts) == 1:
+            return (
+                "*Strategic Note:* Demonstrating the lowest overall ROI "
+                "(114.51%), this search placement requires immediate re-curation."
+            )
+        raise TimeoutError("provider timed out")
+
+    monkeypatch.delenv("GEMINI_MODEL", raising=False)
+    monkeypatch.setattr(main, "run_in_threadpool", timeout_on_retry)
+
+    with caplog.at_level("WARNING", logger=main.__name__):
+        response = client.post(
+            "/api/ask",
+            json={
+                "question": "Summarize Search channel performance",
+                "market": "China",
+                "analysis": {
+                    "market": "China",
+                    "kpis": {
+                        "total_spend": 100,
+                        "total_revenue": 363.44,
+                        "roi": 263.44,
+                    },
+                    "channel_breakdown": [
+                        {
+                            "channel": "Search",
+                            "spend": 100,
+                            "revenue": 363.44,
+                            "roi": 263.44,
+                        }
+                    ],
+                },
+            },
+        )
+
+    assert response.status_code == 200
+    assert response.json()["source"] == "deterministic_fallback"
+    assert "Channel Search ROI: 263.44%" in response.json()["answer"]
+    assert len(set(received_prompts)) == 2
+    retry_prompts = {
+        prompt for prompt in received_prompts
+        if "Your previous answer had wrong or unscoped numbers" in prompt
+    }
+    assert len(retry_prompts) == 1
+    assert "Ask LLM timeout, returning deterministic fallback" in caplog.text
 
 
 def test_ask_fails_over_to_free_model_when_primary_returns_503(monkeypatch, caplog):
@@ -694,7 +754,7 @@ def test_ask_fails_over_to_free_model_when_primary_returns_503(monkeypatch, capl
     assert "switching to free fallback" in caplog.text
 
 
-def test_ask_returns_503_when_primary_and_free_fallback_are_unavailable(
+def test_ask_returns_deterministic_fallback_when_primary_and_free_fallback_fail(
     monkeypatch, caplog
 ):
     class ProviderUnavailableError(Exception):
@@ -713,7 +773,7 @@ def test_ask_returns_503_when_primary_and_free_fallback_are_unavailable(
     monkeypatch.delenv("GEMINI_MODEL", raising=False)
     monkeypatch.setattr(main, "run_in_threadpool", always_unavailable)
     monkeypatch.setattr(main.asyncio, "sleep", record_sleep)
-    with caplog.at_level("ERROR", logger=main.__name__):
+    with caplog.at_level("WARNING", logger=main.__name__):
         response = client.post(
             "/api/ask",
             json={
@@ -723,12 +783,10 @@ def test_ask_returns_503_when_primary_and_free_fallback_are_unavailable(
             },
         )
 
-    assert response.status_code == 503
-    assert response.json() == {
-        "error": "AI service temporarily unavailable",
-        "retryable": True,
-        "reason": "llm_provider_503",
-    }
+    assert response.status_code == 200
+    assert "Total Revenue for China: 500." in response.json()["answer"]
+    assert response.json()["grounded"] is True
+    assert response.json()["source"] == "deterministic_fallback"
     assert models == [
         main.DEFAULT_GEMINI_MODEL,
         main.ASK_FREE_FALLBACK_MODEL,
@@ -740,6 +798,7 @@ def test_ask_returns_503_when_primary_and_free_fallback_are_unavailable(
     ]
     assert "Ask LLM fallback failed" in caplog.text
     assert "fallback_attempt=2" in caplog.text
+    assert "Ask LLM failure, returning deterministic fallback" in caplog.text
 
 
 def test_ask_fallback_retries_once_and_can_recover(monkeypatch, caplog):
