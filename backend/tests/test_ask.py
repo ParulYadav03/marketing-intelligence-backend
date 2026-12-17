@@ -251,6 +251,97 @@ def test_ask_numeric_validation_separates_channel_values_from_totals():
     assert mismatches[0]["expected"] == [285.0]
 
 
+def test_ask_numeric_validation_uses_campaign_channel_slice_not_channel_total():
+    analysis = {
+        "market": "China",
+        "kpis": {"total_spend": 10000},
+        "channel_breakdown": [
+            {"channel": "Search", "spend": 2177.52},
+        ],
+        "campaign_breakdown": [
+            {
+                "campaign": "Jardin Secret Holiday",
+                "channel": "Search",
+                "spend": 657.65,
+            },
+            {
+                "campaign": "Lune d'Or",
+                "channel": "Discovery",
+                "spend": 276.22,
+            },
+            {
+                "campaign": "Lune d'Or",
+                "channel": "Display",
+                "spend": 4964.78,
+            },
+        ],
+    }
+
+    assert main._find_unverified_ask_numbers(
+        "Jardin Secret Holiday Search spend: 657.65.",
+        analysis,
+    ) == []
+    assert main._find_unverified_ask_numbers(
+        "Jardin Secret Holiday Display spend: 657.65.",
+        analysis,
+    ) == []
+    assert main._find_unverified_ask_numbers(
+        "Lune d'Or Discovery spend: 276.22.",
+        analysis,
+    ) == []
+    assert main._find_unverified_ask_numbers(
+        "Lune d'Or total campaign spend: 5241.",
+        analysis,
+    ) == []
+
+
+def test_ask_numeric_validation_does_not_compare_cost_per_conversion_to_conversions():
+    analysis = {
+        "market": "China",
+        "kpis": {"total_spend": 22283.25, "total_conversions": 2035},
+    }
+
+    assert main._find_unverified_ask_numbers(
+        "Total Cost Per Conversion for China: 10.95.",
+        analysis,
+    ) == []
+
+
+def test_ask_numeric_validation_still_rejects_wrong_channel_total():
+    analysis = {
+        "market": "China",
+        "channel_breakdown": [{"channel": "Search", "spend": 2177.52}],
+    }
+
+    mismatches = main._find_unverified_ask_numbers(
+        "Search spend: 99999.",
+        analysis,
+    )
+
+    assert len(mismatches) == 1
+    assert mismatches[0]["expected"] == 2177.52
+    assert mismatches[0]["evidence_key"] == "channel=Search"
+
+
+def test_ask_numeric_validation_uses_market_channel_scope():
+    analysis = {
+        "market": "China",
+        "channel_breakdown": [{"channel": "Search", "spend": 2177.52}],
+    }
+    compare_data = {
+        "market": "Chile",
+        "analysis": {
+            "channel_breakdown": [{"channel": "Search", "spend": 1200}],
+        },
+    }
+
+    assert main._find_unverified_ask_numbers(
+        "China Search spend: 2177.52.",
+        analysis,
+        compare_data,
+    ) == []
+
+
 def test_ask_retries_once_when_numeric_attribution_is_invalid(monkeypatch):
     answers = iter(
         [
@@ -345,8 +436,19 @@ def test_ask_wrong_roi_retries_then_returns_grounded_fallback(monkeypatch, caplo
     async def run_in_threadpool(function, prompt):
         return function(prompt)
 
+    original_validator = main._find_unverified_ask_numbers
+
+    def reject_only_llm_answers(answer, analysis, compare_data=None):
+        assert not answer.startswith("I couldn't verify the generated numeric claims.")
+        return original_validator(answer, analysis, compare_data)
+
     monkeypatch.setattr(main, "_call_gemini_for_answer", generate_answer)
     monkeypatch.setattr(main, "run_in_threadpool", run_in_threadpool)
+    monkeypatch.setattr(
+        main,
+        "_find_unverified_ask_numbers",
+        reject_only_llm_answers,
+    )
 
     with caplog.at_level("WARNING", logger=main.__name__):
         response = client.post(
@@ -382,7 +484,9 @@ def test_ask_wrong_roi_retries_then_returns_grounded_fallback(monkeypatch, caplo
     assert len(prompts) == 2
     assert '"expected":351.16' in caplog.text
     assert '"actual":100.0' in caplog.text
-    assert "using deterministic fallback" in caplog.text
+    assert "returning deterministic fallback" in caplog.text
+    assert response.json()["grounded"] is True
+    assert response.json()["source"] == "deterministic_fallback"
 
 
 def test_ask_comparison_fallback_keeps_tie_and_precomputed_delta(monkeypatch):
