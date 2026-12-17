@@ -134,6 +134,87 @@ def test_analyze_preserves_optional_campaign_id_in_breakdown():
     assert response.json()["campaign_breakdown"][0]["conversions"] == 20
 
 
+def test_zero_denominators_return_null_and_describe_roi_as_unavailable():
+    response = client.post(
+        "/api/analyze",
+        json={
+            "data": [
+                {
+                    **SAMPLE_DATA[0],
+                    "spend": 0,
+                    "revenue": 500,
+                    "clicks": 0,
+                    "conversions": 0,
+                    "impressions": 0,
+                }
+            ]
+        },
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["kpis"]["roi"] is None
+    assert body["kpis"]["ctr"] is None
+    assert body["kpis"]["cpc"] is None
+    assert body["kpis"]["cost_per_conversion"] is None
+    assert body["channel_breakdown"][0]["roi"] is None
+    assert body["campaign_breakdown"][0]["roi"] is None
+    assert any("ROI is N/A (no spend)" in item for item in body["insights_text"])
+
+
+def test_zero_revenue_with_nonzero_spend_keeps_negative_one_hundred_percent_roi():
+    response = client.post(
+        "/api/analyze",
+        json={
+            "data": [
+                {
+                    **SAMPLE_DATA[0],
+                    "spend": 100,
+                    "revenue": 0,
+                    "clicks": 10,
+                    "conversions": 5,
+                    "impressions": 100,
+                }
+            ]
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.json()["kpis"]["roi"] == -100
+    assert response.json()["kpis"]["cpc"] == 10
+    assert response.json()["kpis"]["cost_per_conversion"] == 20
+
+
+def test_analyze_insight_currency_uses_selected_market():
+    expected_symbols = {
+        "United States": "$",
+        "United Kingdom (London)": "£",
+        "China": "¥",
+        "Chile": "$",
+    }
+
+    for market, symbol in expected_symbols.items():
+        response = client.post(
+            "/api/analyze",
+            data={"market": market},
+            files={
+                "file": (
+                    "campaign.csv",
+                    (
+                        "date,campaign,channel,spend,revenue,clicks,conversions,impressions\n"
+                        "2026-04-01,Campaign,Search,100,500,10,5,100"
+                    ).encode(),
+                    "text/csv",
+                )
+            },
+        )
+
+        assert response.status_code == 200
+        insights_text = " ".join(response.json()["insights_text"])
+        assert f"{symbol}500.0 revenue" in insights_text
+        assert "?500" not in insights_text
+
+
 def test_analyze_sample_returns_200_and_channel_breakdown():
     response = client.get("/api/analyze/sample")
     assert response.status_code == 200

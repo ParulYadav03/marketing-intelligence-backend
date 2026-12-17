@@ -51,6 +51,45 @@ def test_save_analysis_endpoint(monkeypatch):
     assert saved == payload
 
 
+def test_save_analysis_endpoint_reports_database_failure(monkeypatch):
+    monkeypatch.setattr(
+        analyze_routes,
+        "save_analysis",
+        lambda **_kwargs: {"ok": False, "error": "database unavailable"},
+    )
+
+    response = client.post(
+        "/api/analysis/save",
+        json={
+            "user_id": "demo-user",
+            "file_name": "campaigns.csv",
+            "kpis": {},
+            "channel_breakdown": [],
+            "insights": {},
+        },
+    )
+
+    assert response.status_code == 500
+    assert response.json()["error"] == "Failed to save analysis. Please retry."
+
+
+def test_history_save_endpoint_reports_database_failure(monkeypatch):
+    monkeypatch.setattr(
+        history_routes,
+        "save_analysis_history",
+        lambda **_kwargs: {
+            "ok": False,
+            "error": "database unavailable",
+            "data": {},
+        },
+    )
+
+    response = client.post("/api/history/save", json={"market": "China"})
+
+    assert response.status_code == 500
+    assert response.json()["error"] == "Failed to save analysis history. Please retry."
+
+
 def test_analysis_latest_and_history_endpoints(monkeypatch):
     analysis = {"id": 5, "file_name": "campaigns.csv"}
     history = [{"id": 5, "file_name": "campaigns.csv", "created_at": "2026-12-12"}]
@@ -66,6 +105,18 @@ def test_analysis_latest_and_history_endpoints(monkeypatch):
     assert past.status_code == 200
     assert past.json()["history"] == history
     assert past.json()["analyses"] == history
+
+
+def test_analysis_history_endpoint_reports_database_failure(monkeypatch):
+    def fail(**_kwargs):
+        raise RuntimeError("database unavailable")
+
+    monkeypatch.setattr(analyze_routes, "get_analysis_history", fail)
+
+    response = client.get("/api/analysis/history", params={"user_id": "demo-user"})
+
+    assert response.status_code == 500
+    assert response.json()["error"] == "Could not load Analysis History. Please retry."
 
 
 def test_history_endpoint_returns_full_analysis_under_legacy_and_current_keys(monkeypatch):
@@ -89,6 +140,18 @@ def test_history_endpoint_returns_full_analysis_under_legacy_and_current_keys(mo
     assert response.json()["history"] == history
     assert response.json()["analyses"] == history
     assert response.json()["items"] == history
+
+
+def test_history_endpoint_reports_database_failure(monkeypatch):
+    def fail(**_kwargs):
+        raise RuntimeError("database unavailable")
+
+    monkeypatch.setattr(history_routes, "get_analysis_history", fail)
+
+    response = client.get("/api/history", params={"user_id": "demo-user"})
+
+    assert response.status_code == 500
+    assert response.json()["error"] == "Could not load Analysis History. Please retry."
 
 
 def test_delete_analysis_endpoint_returns_success(monkeypatch):

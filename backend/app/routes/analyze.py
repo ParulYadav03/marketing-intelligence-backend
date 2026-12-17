@@ -29,6 +29,7 @@ def _error(message: str, status_code: int = 400) -> JSONResponse:
 async def analyze_data(request: Request, file: UploadFile | None = File(None)):
     try:
         df = None
+        market = (request.query_params.get("market") or "").strip() or None
 
         # If a file was actually uploaded (multipart)
         if file is not None and file.filename:
@@ -40,6 +41,8 @@ async def analyze_data(request: Request, file: UploadFile | None = File(None)):
             if not contents or not contents.strip():
                 return _error("CSV file is empty")
             df, _summary = parse_csv(contents)
+            form = await request.form()
+            market = str(form.get("market") or market or "").strip() or None
         else:
             # Try JSON body: { "data": [...] }
             content_type = (request.headers.get("content-type") or "").lower()
@@ -47,6 +50,7 @@ async def analyze_data(request: Request, file: UploadFile | None = File(None)):
                 body = await request.json()
                 if not isinstance(body, dict) or "data" not in body:
                     return _error("JSON body must contain a 'data' field")
+                market = str(body.get("market") or market or "").strip() or None
                 data = body.get("data")
                 if not isinstance(data, list) or len(data) == 0:
                     return _error("No data available for analysis")
@@ -54,7 +58,7 @@ async def analyze_data(request: Request, file: UploadFile | None = File(None)):
             else:
                 return _error("Provide a CSV file or JSON body with 'data'")
 
-        result = await run_in_threadpool(calculate_insights, df)
+        result = await run_in_threadpool(calculate_insights, df, market=market)
         return {"success": True, **result}
 
     except ValueError as exc:
@@ -73,6 +77,8 @@ def save_analysis_data(body: AnalysisSaveRequest):
         insights=body.insights,
         raw_response=body.raw_response,
     )
+    if not result.get("ok"):
+        return _error("Failed to save analysis. Please retry.", status_code=500)
     return {
         "success": result.get("ok", False),
         "saved": result.get("ok", False),
@@ -93,20 +99,23 @@ def latest_analysis(user_id: str = "demo-user"):
 
 @router.get("/analysis/history")
 def analysis_history(user_id: str = "demo-user"):
-    history = get_analysis_history(user_id=user_id)
-    return {
-        "success": True,
-        "configured": is_supabase_configured(),
-        "history": history,
-        "analyses": history,
-    }
+    try:
+        history = get_analysis_history(user_id=user_id)
+        return {
+            "success": True,
+            "configured": is_supabase_configured(),
+            "history": history,
+            "analyses": history,
+        }
+    except Exception:
+        return _error("Could not load Analysis History. Please retry.", status_code=500)
 
 
 @router.get("/analyze/sample")
-def analyze_sample():
+def analyze_sample(market: str | None = None):
     try:
         df = get_sample_data()
-        result = calculate_insights(df)
+        result = calculate_insights(df, market=market)
         return {"success": True, **result}
     except ValueError as exc:
         return _error(str(exc))

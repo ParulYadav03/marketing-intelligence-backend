@@ -5,14 +5,36 @@ from app.utils.data_validation import (
     validate_and_convert_numeric_columns,
 )
 
-def _safe_div(numerator: float, denominator: float) -> float:
-    if denominator == 0:
-        return 0.0
+def _safe_div(numerator: float | None, denominator: float | None) -> float | None:
+    if numerator is None or denominator is None or denominator == 0:
+        return None
     return float(numerator) / float(denominator)
 
 
-def _round2(value: float) -> float:
+def _round2(value: float | None) -> float | None:
+    if value is None:
+        return None
     return round(float(value) + 1e-12, 2)
+
+
+def _roi_percentage(revenue: float, spend: float) -> float | None:
+    ratio = _safe_div(revenue - spend, spend)
+    return None if ratio is None else ratio * 100
+
+
+def _currency_prefix(market: str | None) -> str:
+    normalized_market = "".join(
+        character for character in str(market or "").casefold() if character.isalnum()
+    )
+    if "china" in normalized_market:
+        return "\u00a5"
+    if "unitedkingdom" in normalized_market or normalized_market.startswith("uk") or "london" in normalized_market:
+        return "\u00a3"
+    if "chile" in normalized_market:
+        return "$"
+    if "unitedstates" in normalized_market or normalized_market in {"us", "usa", ""}:
+        return "$"
+    return "USD "
 
 
 def _native(value):
@@ -24,7 +46,7 @@ def _native(value):
     return value
 
 
-def calculate_insights(df: pd.DataFrame) -> dict:
+def calculate_insights(df: pd.DataFrame, market: str | None = None) -> dict:
     if df is None or df.empty:
         raise ValueError("No data available for analysis")
 
@@ -59,8 +81,9 @@ def calculate_insights(df: pd.DataFrame) -> dict:
     total_clicks = float(data["clicks"].sum())
     total_impressions = float(data["impressions"].sum())
 
-    roi = _safe_div((total_revenue - total_spend), total_spend) * 100
-    ctr = _safe_div(total_clicks, total_impressions) * 100
+    roi = _roi_percentage(total_revenue, total_spend)
+    ctr_ratio = _safe_div(total_clicks, total_impressions)
+    ctr = None if ctr_ratio is None else ctr_ratio * 100
     cpc = _safe_div(total_spend, total_clicks)
     cost_per_conversion = _safe_div(total_spend, total_conversions)
 
@@ -92,11 +115,14 @@ def calculate_insights(df: pd.DataFrame) -> dict:
                 "spend": _round2(spend),
                 "revenue": _round2(revenue),
                 "conversions": _round2(float(row["conversions"])),
-                "roi": _round2(_safe_div((revenue - spend), spend) * 100),
+                "roi": _round2(_roi_percentage(revenue, spend)),
                 "clicks": _round2(float(row["clicks"])),
             }
         )
-    channel_breakdown.sort(key=lambda x: x["roi"], reverse=True)
+    channel_breakdown.sort(
+        key=lambda item: (item["roi"] is not None, item["roi"] or 0),
+        reverse=True,
+    )
 
     # Daily trend
     daily = (
@@ -153,7 +179,7 @@ def calculate_insights(df: pd.DataFrame) -> dict:
             "spend": _round2(spend),
             "revenue": _round2(revenue),
             "conversions": _round2(float(row["conversions"])),
-            "roi": _round2(_safe_div((revenue - spend), spend) * 100),
+            "roi": _round2(_roi_percentage(revenue, spend)),
         }
         if "campaign_id" in row.index:
             campaign["campaign_id"] = str(row["campaign_id"])
@@ -170,7 +196,7 @@ def calculate_insights(df: pd.DataFrame) -> dict:
             "spend": _round2(spend),
             "revenue": _round2(revenue),
             "conversions": _round2(float(row["conversions"])),
-            "roi": _round2(_safe_div((revenue - spend), spend) * 100),
+            "roi": _round2(_roi_percentage(revenue, spend)),
         }
         if "campaign_id" in row.index:
             campaign["campaign_id"] = str(row["campaign_id"])
@@ -178,18 +204,21 @@ def calculate_insights(df: pd.DataFrame) -> dict:
 
     # Insights text (3 simple strings) - rule-based defaults
     insights_text = []
-    if channel_breakdown:
-        best_channel = max(channel_breakdown, key=lambda x: x["roi"])
+    channels_with_roi = [channel for channel in channel_breakdown if channel["roi"] is not None]
+    if channels_with_roi:
+        best_channel = max(channels_with_roi, key=lambda channel: channel["roi"])
         insights_text.append(
             f"{best_channel['channel']} gives highest ROI of {best_channel['roi']}%"
         )
+    elif channel_breakdown:
+        insights_text.append("ROI is N/A (no spend).")
     else:
         insights_text.append("No channel data available to determine ROI leader.")
 
     if daily_trend:
         best_day = max(daily_trend, key=lambda x: x["revenue"])
         insights_text.append(
-            f"Best day was {best_day['date']} with ?{best_day['revenue']} revenue"
+            f"Best day was {best_day['date']} with {_currency_prefix(market)}{best_day['revenue']} revenue"
         )
     else:
         insights_text.append("No daily trend data available.")

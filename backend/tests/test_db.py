@@ -2,6 +2,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import pytest
+
 from app.services import db
 
 
@@ -78,6 +80,35 @@ def test_get_analysis_history_returns_full_raw_analysis(monkeypatch):
     assert history[0]["raw_response"]["channel_breakdown"] == raw_response["channel_breakdown"]
     assert history[0]["raw_response"]["top_campaigns"] == [{"campaign": "Spring"}]
     assert history[0]["raw_response"]["file_name"] == "campaigns.csv"
+
+
+def test_get_analysis_history_raises_when_supabase_is_not_configured(monkeypatch):
+    monkeypatch.setattr(db, "supabase", None)
+
+    with pytest.raises(RuntimeError, match="Supabase is not configured"):
+        db.get_analysis_history("demo-user")
+
+
+def test_get_analysis_history_raises_on_query_failure(monkeypatch):
+    client = Mock()
+    client.table.return_value.select.return_value.eq.return_value.order.return_value.execute.side_effect = (
+        RuntimeError("database unavailable")
+    )
+    monkeypatch.setattr(db, "supabase", client)
+
+    with pytest.raises(RuntimeError, match="database unavailable"):
+        db.get_analysis_history("demo-user")
+
+
+def test_get_analyses_history_raises_on_query_failure(monkeypatch):
+    client = Mock()
+    client.table.return_value.select.return_value.order.return_value.limit.return_value.execute.side_effect = (
+        RuntimeError("history table unavailable")
+    )
+    monkeypatch.setattr(db, "supabase", client)
+
+    with pytest.raises(RuntimeError, match="history table unavailable"):
+        db.get_analyses_history()
 
 
 def test_delete_analysis_record_removes_analysis_and_all_review_decision_scopes(monkeypatch):

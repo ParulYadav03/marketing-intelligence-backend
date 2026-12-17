@@ -37,6 +37,11 @@ def save_history(body: HistorySaveRequest):
             kpis=body.kpis,
             recommendations=body.recommendations,
         )
+        if not result.get("ok"):
+            return _error(
+                "Failed to save analysis history. Please retry.",
+                status_code=500,
+            )
         return {
             "success": result.get("ok", False),
             "saved": result.get("ok", False),
@@ -45,7 +50,7 @@ def save_history(body: HistorySaveRequest):
             **({"error": result["error"]} if result.get("error") else {}),
         }
     except Exception as exc:
-        return _error(f"Failed to save analysis history: {str(exc)}", status_code=500)
+        return _error("Failed to save analysis history. Please retry.", status_code=500)
 
 
 @router.get("/history")
@@ -62,7 +67,7 @@ def list_history(user_id: str = "demo-user", limit: int = 50):
             "items": analyses,
         }
     except Exception as exc:
-        return _error(f"Failed to fetch analysis history: {str(exc)}", status_code=500)
+        return _error("Could not load Analysis History. Please retry.", status_code=500)
 
 
 @router.delete("/analyses/{analysis_id}")

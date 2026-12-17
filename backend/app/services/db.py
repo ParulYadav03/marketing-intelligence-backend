@@ -217,14 +217,14 @@ def save_analysis(
         "raw_response": full_analysis,
     }
     if supabase is None:
-        return {"ok": False, "saved_to": "memory", "data": payload}
+        return {"ok": False, "saved_to": "memory", "error": "Supabase is not configured"}
 
     try:
         response = supabase.table("analyses").insert(payload).execute()
         rows = getattr(response, "data", None) or []
         return {"ok": True, "saved_to": "supabase", "data": rows[0] if rows else payload}
     except Exception as exc:
-        return {"ok": False, "saved_to": "memory", "error": str(exc), "data": payload}
+        return {"ok": False, "saved_to": "memory", "error": str(exc)}
 
 
 def get_latest_analysis(user_id: str = "demo-user") -> dict[str, Any] | None:
@@ -250,39 +250,36 @@ def get_latest_analysis(user_id: str = "demo-user") -> dict[str, Any] | None:
 def get_analysis_history(user_id: str) -> list[dict[str, Any]]:
     """Fetch complete saved analyses for a user's history."""
     if supabase is None:
-        return []
+        raise RuntimeError("Supabase is not configured")
 
-    try:
-        response = (
-            supabase.table("analyses")
-            .select("*")
-            .eq("user_id", user_id)
-            .order("created_at", desc=True)
-            .execute()
-        )
-        rows = getattr(response, "data", None) or []
-        history = []
-        for row in rows:
-            record = dict(row)
-            raw_response = record.get("raw_response")
-            analysis = dict(raw_response) if isinstance(raw_response, dict) else {}
-            summary = record.get("summary")
-            if isinstance(summary, dict):
-                analysis = {**summary, **analysis}
-            insights = record.get("insights")
-            if isinstance(insights, dict):
-                analysis = {**insights, **analysis}
-            elif insights is not None:
-                analysis.setdefault("insights", insights)
-            if record.get("file_name"):
-                analysis.setdefault("file_name", record["file_name"])
-            if record.get("market"):
-                analysis.setdefault("market", record["market"])
-            record["raw_response"] = analysis
-            history.append(record)
-        return history
-    except Exception:
-        return []
+    response = (
+        supabase.table("analyses")
+        .select("*")
+        .eq("user_id", user_id)
+        .order("created_at", desc=True)
+        .execute()
+    )
+    rows = getattr(response, "data", None) or []
+    history = []
+    for row in rows:
+        record = dict(row)
+        raw_response = record.get("raw_response")
+        analysis = dict(raw_response) if isinstance(raw_response, dict) else {}
+        summary = record.get("summary")
+        if isinstance(summary, dict):
+            analysis = {**summary, **analysis}
+        insights = record.get("insights")
+        if isinstance(insights, dict):
+            analysis = {**insights, **analysis}
+        elif insights is not None:
+            analysis.setdefault("insights", insights)
+        if record.get("file_name"):
+            analysis.setdefault("file_name", record["file_name"])
+        if record.get("market"):
+            analysis.setdefault("market", record["market"])
+        record["raw_response"] = analysis
+        history.append(record)
+    return history
 
 
 def delete_analysis_record(analysis_id: str, user_id: str = "demo-user") -> dict[str, Any]:
@@ -461,7 +458,7 @@ def save_analysis_history(
         "created_at": datetime.now(timezone.utc).isoformat(),
     }
     if supabase is None:
-        return {"ok": False, "saved_to": "memory", "data": payload}
+        return {"ok": False, "saved_to": "memory", "error": "Supabase is not configured", "data": payload}
 
     try:
         response = supabase.table("analyses_history").insert(payload).execute()
@@ -474,17 +471,14 @@ def save_analysis_history(
 def get_analyses_history(limit: int = 50) -> tuple[list[dict[str, Any]], bool]:
     """Fetch analysis history rows (newest first) and whether Supabase responded."""
     if supabase is None:
-        return [], False
+        raise RuntimeError("Supabase is not configured")
 
-    try:
-        response = (
-            supabase.table("analyses_history")
-            .select("*")
-            .order("created_at", desc=True)
-            .limit(limit)
-            .execute()
-        )
-        rows = getattr(response, "data", None) or []
-        return rows, True
-    except Exception:
-        return [], False
+    response = (
+        supabase.table("analyses_history")
+        .select("*")
+        .order("created_at", desc=True)
+        .limit(limit)
+        .execute()
+    )
+    rows = getattr(response, "data", None) or []
+    return rows, True
