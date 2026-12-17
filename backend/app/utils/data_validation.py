@@ -1,7 +1,20 @@
 import math
+import unicodedata
 from typing import Iterable
 
 import pandas as pd
+
+
+def _normalize_numeric_value(value):
+    if not isinstance(value, str):
+        return value
+    normalized = value.replace(",", "").strip()
+    normalized = "".join(
+        character
+        for character in normalized
+        if unicodedata.category(character) != "Sc"
+    )
+    return normalized.strip()
 
 
 def validate_and_convert_date_column(
@@ -31,7 +44,10 @@ def validate_and_convert_numeric_columns(
     invalid_count = 0
 
     for column in columns:
-        numeric = pd.to_numeric(data[column], errors="coerce")
+        numeric = pd.to_numeric(
+            data[column].map(_normalize_numeric_value),
+            errors="coerce",
+        )
         is_valid = numeric.map(
             lambda value: pd.notna(value)
             and math.isfinite(float(value))

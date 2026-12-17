@@ -19,6 +19,7 @@ REQUIRED_COLUMNS = [
 ]
 
 NUMERIC_COLUMNS = ["spend", "revenue", "clicks", "conversions", "impressions"]
+OPTIONAL_COLUMNS = ["campaign_id"]
 
 
 def parse_csv(file_bytes: bytes) -> tuple[pd.DataFrame, dict]:
@@ -40,8 +41,9 @@ def parse_csv(file_bytes: bytes) -> tuple[pd.DataFrame, dict]:
     if missing:
         raise ValueError(f"Missing required columns: {', '.join(missing)}")
 
-    # Keep only expected columns (in order)
-    df = df[REQUIRED_COLUMNS].copy()
+    # Keep the supported columns in order; campaign_id is optional input evidence.
+    columns = REQUIRED_COLUMNS + [column for column in OPTIONAL_COLUMNS if column in df]
+    df = df[columns].copy()
 
     # Validate metric values before converting them; malformed values must not become zero.
     df = validate_and_convert_date_column(df)

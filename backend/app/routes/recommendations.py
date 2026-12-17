@@ -22,8 +22,11 @@ from app.services.recommender import (
     InsufficientICPDataError,
     InvalidRecommendationResponseError,
     RecommendationUnavailableError,
+    deduplicate_recommendations,
     generate_icp_profile,
     generate_recommendations,
+    has_multiple_recommendation_channels,
+    recommendation_opportunity_count,
 )
 from app.utils.sample_data import get_sample_data
 
@@ -52,9 +55,14 @@ def _error(message: str, status_code: int = 400) -> JSONResponse:
     return JSONResponse(status_code=status_code, content={"error": message})
 
 
-def _build_response(recommendations: list[dict]) -> dict:
+def _build_response(
+    recommendations: list[dict],
+    include_note: bool = False,
+    max_recommendations: int = 8,
+) -> dict:
+    recommendations = deduplicate_recommendations(recommendations)[:max_recommendations]
     high_count = sum(1 for r in recommendations if r.get("priority") == "High")
-    return {
+    response = {
         "success": True,
         "count": len(recommendations),
         "recommendations": recommendations,
@@ -63,6 +71,9 @@ def _build_response(recommendations: list[dict]) -> dict:
             "estimated_impact": "Directional; validate results after rollout.",
         },
     }
+    if include_note:
+        response["note"] = "No more distinct recommendations"
+    return response
 
 
 @router.post("/recommendations/status")
@@ -227,7 +238,11 @@ async def recommendations(request: Request, file: UploadFile | None = File(None)
                 recs = await run_in_threadpool(generate_recommendations, insights)
             else:
                 raise
-        return _build_response(recs)
+        return _build_response(
+            recs,
+            include_note=not has_multiple_recommendation_channels(insights),
+            max_recommendations=recommendation_opportunity_count(insights),
+        )
 
     except RecommendationUnavailableError:
         logger.exception("AI recommendation service is unavailable")
@@ -248,7 +263,11 @@ def recommendations_sample():
         df = get_sample_data()
         insights = calculate_insights(df)
         recs = generate_recommendations(insights)
-        return _build_response(recs)
+        return _build_response(
+            recs,
+            include_note=not has_multiple_recommendation_channels(insights),
+            max_recommendations=recommendation_opportunity_count(insights),
+        )
 
     except RecommendationUnavailableError:
         logger.exception("AI recommendation service is unavailable")

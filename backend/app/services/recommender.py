@@ -24,6 +24,8 @@ RECOMMENDATION_RESPONSE_SCHEMA = {
                     "description": {"type": "string"},
                     "priority": {"type": "string", "enum": ["High", "Medium", "Low"]},
                     "channel": {"type": "string"},
+                    "campaign": {"type": "string"},
+                    "campaign_id": {"type": "string"},
                     "impact": {"type": "string", "enum": ["High", "Medium", "Low"]},
                     "effort": {"type": "string", "enum": ["High", "Medium", "Low"]},
                     "action": {"type": "string"},
@@ -266,33 +268,61 @@ def _extract_kpis(insights: Any) -> dict[str, Any]:
     return {}
 
 
-def _build_metrics_context(insights: Any) -> tuple[dict[str, Any], dict[str, dict[str, float]]]:
+def _optional_float(row: dict[str, Any], key: str) -> float | None:
+    if key not in row or row[key] is None:
+        return None
+    try:
+        number = float(row[key])
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _extract_campaign_breakdown(insights: Any) -> list[dict[str, Any]]:
+    if not isinstance(insights, dict):
+        return []
+    for key in ("campaign_breakdown", "top_campaigns"):
+        rows = insights.get(key)
+        if isinstance(rows, list):
+            return [row for row in rows if isinstance(row, dict)]
+    nested = insights.get("insights")
+    if isinstance(nested, dict):
+        return _extract_campaign_breakdown(nested)
+    return []
+
+
+def _build_metrics_context(
+    insights: Any,
+) -> tuple[
+    dict[str, Any],
+    dict[str, dict[str, Any]],
+    dict[tuple[str, str], dict[str, Any]],
+]:
     channels: list[dict[str, Any]] = []
-    channel_metrics: dict[str, dict[str, float]] = {}
+    channel_metrics: dict[str, dict[str, Any]] = {}
 
     for row in _extract_channel_breakdown(insights):
         name = str(row.get("channel") or row.get("name") or "").strip()
         if not name:
             continue
-        spend = _to_float(row.get("spend"))
-        revenue = _to_float(row.get("revenue"))
-        roi = _to_float(row.get("roi"))
-        if row.get("roi") is None and spend:
-            roi = ((revenue - spend) / spend) * 100
         metrics = {
-            "spend": spend,
-            "revenue": revenue,
-            "roi": roi,
-            "conversions": _to_float(row.get("conversions")),
-            "clicks": _to_float(row.get("clicks")),
+            key: value
+            for key in ("spend", "revenue", "roi", "conversions", "clicks")
+            if (value := _optional_float(row, key)) is not None
         }
+        spend = metrics.get("spend")
+        revenue = metrics.get("revenue")
+        if "roi" not in metrics and spend is not None and revenue is not None and spend > 0:
+            metrics["roi"] = ((revenue - spend) / spend) * 100
+        if "campaign_id" in row and row["campaign_id"] is not None:
+            metrics["campaign_id"] = str(row["campaign_id"])
         channels.append({"channel": name, **metrics})
         channel_metrics[name.casefold()] = metrics
 
     kpis = _extract_kpis(insights)
     context: dict[str, Any] = {
         "kpis": {
-            key: _to_float(kpis.get(key))
+            key: value
             for key in (
                 "total_spend",
                 "total_revenue",
@@ -304,10 +334,36 @@ def _build_metrics_context(insights: Any) -> tuple[dict[str, Any], dict[str, dic
                 "cpc",
                 "cost_per_conversion",
             )
-            if kpis.get(key) is not None
+            if (value := _optional_float(kpis, key)) is not None
         },
         "channels": channels,
     }
+
+    campaign_metrics: dict[tuple[str, str], dict[str, Any]] = {}
+    campaigns = []
+    for row in _extract_campaign_breakdown(insights):
+        name = str(row.get("campaign") or row.get("name") or "").strip()
+        channel = str(row.get("channel") or "").strip()
+        if not name or not channel:
+            continue
+        metrics = {
+            key: value
+            for key in ("spend", "revenue", "roi", "conversions", "clicks")
+            if (value := _optional_float(row, key)) is not None
+        }
+        spend = metrics.get("spend")
+        revenue = metrics.get("revenue")
+        if "roi" not in metrics and spend is not None and revenue is not None and spend > 0:
+            metrics["roi"] = ((revenue - spend) / spend) * 100
+        campaign_id = row.get("campaign_id")
+        if campaign_id is not None:
+            metrics["campaign_id"] = str(campaign_id)
+        campaign = {"campaign": name, "channel": channel, **metrics}
+        campaigns.append(campaign)
+        campaign_metrics[(name.casefold(), channel.casefold())] = campaign
+
+    if campaigns:
+        context["campaign_breakdown"] = campaigns
 
     if isinstance(insights, dict):
         raw = insights.get("insights")
@@ -320,7 +376,7 @@ def _build_metrics_context(insights: Any) -> tuple[dict[str, Any], dict[str, dic
 
     if not channels and not context["kpis"]:
         raise ValueError("No marketing metrics available to generate recommendations")
-    return context, channel_metrics
+    return context, channel_metrics, campaign_metrics
 
 
 def _get_client():
@@ -362,6 +418,7 @@ def _recommendation_prompt(
             "Brand: Maison Allelique. Ultra-luxury niche fragrance house. "
             "No discounting. No mass marketing. Protect exclusivity, selective distribution, and VIP clienteling."
         )
+    requested_count = min(MAX_RECOMMENDATIONS, max(1, len(context["channels"])))
 
     return f"""You are a senior luxury marketing strategist for Maison Allelique.
 
@@ -381,11 +438,12 @@ MANDATORY RULES:
 - Use only the supplied metrics for performance evidence; do not recalculate KPIs or invent benchmarks/causes/predicted revenue.
 
 TASK:
-Create actionable recommendations using only the supplied metrics.
-Return a JSON object with one key, "recommendations", containing up to {MAX_RECOMMENDATIONS} recommendations.
-Each item must contain: title, description, priority, channel, impact, effort, action, reason.
+Generate {requested_count} DISTINCT recommendations using only the supplied metrics. Each must use a DIFFERENT channel or a DIFFERENT campaign. NEVER reuse the same ROI, spend, and conversions with a different title. If only 1 distinct opportunity exists, return only 1.
+Return a JSON object with one key, "recommendations", containing up to {requested_count} recommendations.
+Each item must contain: title, description, priority, channel, impact, effort, action, reason; include campaign and campaign_id when using campaign-level evidence.
 priority, impact, and effort must each be exactly High, Medium, or Low.
 The only allowed channel names are: {json.dumps(allowed_channels, ensure_ascii=False)}. Use one exactly as written.
+Use campaign names and campaign_id values only from campaign_breakdown. When using campaign-level evidence, cite that campaign and use only its own figures. Otherwise use the selected channel's own figures. Never copy top-channel figures onto another recommendation.
 If there are no channel rows, use "All".
 Ground each reason in the supplied figures. Do not invent benchmarks, causes, or predicted percentages/revenue.
 Do not return a recommendation unless the data supports a specific action. Return an empty array if no action is justified.
@@ -398,8 +456,9 @@ Supplied metrics:
 
 def _parse_recommendations(
     response_text: str,
-    channel_metrics: dict[str, dict[str, float]],
+    channel_metrics: dict[str, dict[str, Any]],
     channel_names: dict[str, str],
+    campaign_metrics: dict[tuple[str, str], dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     try:
         payload = json.loads(response_text)
@@ -420,9 +479,20 @@ def _parse_recommendations(
             raise InvalidRecommendationResponseError("AI returned an invalid recommendation")
 
         channel = str(item.get("channel") or "").strip()
-        metrics = channel_metrics.get(channel.casefold())
+        normalized_channel = channel.casefold()
+        metrics = channel_metrics.get(normalized_channel)
         if metrics is None and not (not channel_metrics and channel.casefold() == "all"):
             raise UnknownRecommendationChannelError(channel)
+        campaign_name = str(item.get("campaign") or "").strip()
+        if campaign_name:
+            metrics = (campaign_metrics or {}).get(
+                (campaign_name.casefold(), normalized_channel)
+            )
+            if metrics is None:
+                raise InvalidRecommendationResponseError(
+                    "AI recommendation used an unsupported campaign"
+                )
+            channel = str(metrics["channel"])
 
         text_fields = ("title", "description", "action", "reason")
         normalized = {
@@ -445,14 +515,81 @@ def _parse_recommendations(
             **levels,
             "channel": channel_names.get(channel.casefold(), "All"),
         }
+        if campaign_name:
+            recommendation["campaign"] = str(metrics["campaign"])
+            if metrics.get("campaign_id") is not None:
+                recommendation["campaign_id"] = metrics["campaign_id"]
         if metrics is not None:
-            recommendation.update(metrics)
+            recommendation.update(
+                {
+                    key: value
+                    for key, value in metrics.items()
+                    if key not in {"campaign", "channel", "campaign_id"}
+                }
+            )
         recommendations.append(recommendation)
 
     recommendations.sort(
         key=lambda item: PRIORITY_ORDER[item["priority"]],
     )
-    return recommendations
+    return deduplicate_recommendations(recommendations)[:max(1, len(channel_metrics))]
+
+
+def _dedupe_number(value: Any) -> float | str | None:
+    if value is None:
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return str(value).strip().casefold()
+    return round(number, 8) if math.isfinite(number) else None
+
+
+def deduplicate_recommendations(
+    recommendations: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Keep only recommendations with distinct channel/campaign performance evidence."""
+    deduplicated = []
+    seen: dict[tuple[Any, ...], list[str | None]] = {}
+    for recommendation in recommendations:
+        if not isinstance(recommendation, dict):
+            continue
+        campaign_identity = recommendation.get("campaign_id") or recommendation.get("campaign")
+        base_key = (
+            str(recommendation.get("channel") or "").strip().casefold(),
+            _dedupe_number(recommendation.get("roi")),
+            _dedupe_number(recommendation.get("spend")),
+            _dedupe_number(recommendation.get("conversions")),
+        )
+        identity = (
+            str(campaign_identity).strip().casefold()
+            if campaign_identity is not None
+            else None
+        )
+        previous_identities = seen.setdefault(base_key, [])
+        if any(
+            previous is None or identity is None or previous == identity
+            for previous in previous_identities
+        ):
+            continue
+        previous_identities.append(identity)
+        item = dict(recommendation)
+        item["id"] = f"rec-{len(deduplicated) + 1}"
+        deduplicated.append(item)
+    return deduplicated
+
+
+def has_multiple_recommendation_channels(insights: Any) -> bool:
+    return recommendation_opportunity_count(insights) > 1
+
+
+def recommendation_opportunity_count(insights: Any) -> int:
+    channel_names = {
+        str(row.get("channel") or row.get("name") or "").strip().casefold()
+        for row in _extract_channel_breakdown(insights)
+        if str(row.get("channel") or row.get("name") or "").strip()
+    }
+    return min(MAX_RECOMMENDATIONS, max(1, len(channel_names)))
 
 
 def generate_recommendations(
@@ -461,7 +598,7 @@ def generate_recommendations(
     brand_context: str | None = None,
 ) -> list[dict[str, Any]]:
     """Ask the configured LLM to produce recommendations grounded in analysis metrics."""
-    context, channel_metrics = _build_metrics_context(insights)
+    context, channel_metrics, campaign_metrics = _build_metrics_context(insights)
     channel_names = {
         row["channel"].casefold(): row["channel"]
         for row in context["channels"]
@@ -509,7 +646,12 @@ def generate_recommendations(
                 brand_context=brand_context,
             )
         )
-        return _parse_recommendations(response_text, channel_metrics, channel_names)
+        return _parse_recommendations(
+            response_text,
+            channel_metrics,
+            channel_names,
+            campaign_metrics,
+        )
     except UnknownRecommendationChannelError as exc:
         response_text = request_response(
             _recommendation_prompt(
@@ -519,7 +661,12 @@ def generate_recommendations(
                 brand_context=brand_context,
             )
         )
-        return _parse_recommendations(response_text, channel_metrics, channel_names)
+        return _parse_recommendations(
+            response_text,
+            channel_metrics,
+            channel_names,
+            campaign_metrics,
+        )
 
 
 def generate_icp_profile(
@@ -529,7 +676,7 @@ def generate_icp_profile(
 ) -> dict[str, Any]:
     """Generate an evidence-grounded, market-specific ICP from an existing analysis."""
     try:
-        context, _channel_metrics = _build_metrics_context(insights)
+        context, _channel_metrics, _campaign_metrics = _build_metrics_context(insights)
     except ValueError as exc:
         raise InsufficientICPDataError(
             "Insufficient data to define ICP for this market"

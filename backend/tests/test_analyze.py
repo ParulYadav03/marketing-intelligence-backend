@@ -101,6 +101,39 @@ def test_analyze_processes_two_different_csvs_in_sequence():
     assert second.json()["kpis"]["total_revenue"] == 1400
 
 
+def test_analyze_normalizes_currency_formatted_csv_values():
+    csv_data = (
+        "date,campaign,channel,spend,revenue,clicks,conversions,impressions\n"
+        '2026-04-01,China Search,Google Ads,"¥9,700","¥20,000",100,10,1000'
+    )
+    response = client.post(
+        "/api/analyze",
+        files={"file": ("sample-data.csv", csv_data.encode(), "text/csv")},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["kpis"]["total_spend"] == 9700
+    assert response.json()["kpis"]["total_revenue"] == 20000
+
+
+def test_analyze_preserves_optional_campaign_id_in_breakdown():
+    response = client.post(
+        "/api/analyze",
+        json={
+            "data": [
+                {
+                    **SAMPLE_DATA[0],
+                    "campaign_id": "campaign-1",
+                }
+            ]
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.json()["campaign_breakdown"][0]["campaign_id"] == "campaign-1"
+    assert response.json()["campaign_breakdown"][0]["conversions"] == 20
+
+
 def test_analyze_sample_returns_200_and_channel_breakdown():
     response = client.get("/api/analyze/sample")
     assert response.status_code == 200

@@ -15,12 +15,9 @@ client = TestClient(app)
 
 @pytest.fixture(autouse=True)
 def mock_route_recommendations(monkeypatch):
-    def generate(insights):
+    def generate(insights, *_args):
         channels = recommender._extract_channel_breakdown(insights)
-        names = [
-            str(row.get("channel") or row.get("name") or "Unknown")
-            for row in channels
-        ] or ["All"]
+        names = [str(row.get("channel") or row.get("name") or "Unknown") for row in channels] or ["All"]
         return [
             {
                 "id": f"rec-{index}",
@@ -32,6 +29,14 @@ def mock_route_recommendations(monkeypatch):
                 "effort": "Low",
                 "action": f"Review {channel} campaign allocation",
                 "reason": f"Use the supplied performance data for {channel}.",
+                **next(
+                    (
+                        row
+                        for row in channels
+                        if str(row.get("channel") or row.get("name") or "Unknown") == channel
+                    ),
+                    {},
+                ),
             }
             for index, channel in enumerate(names, start=1)
         ]
@@ -97,6 +102,72 @@ def test_recommendations_post_json_returns_200_and_valid_items():
         assert rec["priority"] in {"High", "Medium", "Low"}
         assert isinstance(rec["action"], str) and rec["action"]
         assert isinstance(rec["reason"], str) and rec["reason"]
+
+
+def test_recommendations_endpoint_deduplicates_china_response_before_returning(monkeypatch):
+    metrics = {
+        "channel": "Google Ads",
+        "roi": 383.87,
+        "spend": 1550.0,
+        "conversions": 165,
+    }
+
+    def duplicate_recommendations(_insights, *_args):
+        return [
+            {"id": "rec-1", "title": "Increase Google budget", **metrics},
+            {"id": "rec-2", "title": "Scale Brand Search", **metrics},
+        ]
+
+    monkeypatch.setattr(
+        recommendations_route,
+        "generate_recommendations",
+        duplicate_recommendations,
+    )
+    response = client.post(
+        "/api/recommendations",
+        json={"market": "China", "data": SAMPLE_DATA},
+    )
+
+    assert response.status_code == 200
+    recommendations = response.json()["recommendations"]
+    assert len(recommendations) == 1
+    assert recommendations[0]["title"] == "Increase Google budget"
+
+
+def test_recommendations_one_channel_returns_one_recommendation_and_note():
+    response = client.post(
+        "/api/recommendations",
+        json={"data": [SAMPLE_DATA[0]]},
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["count"] == 1
+    assert body["note"] == "No more distinct recommendations"
+
+
+def test_recommendations_two_channels_return_distinct_grounded_figures():
+    response = client.post(
+        "/api/recommendations",
+        json={"data": SAMPLE_DATA[:2]},
+    )
+
+    assert response.status_code == 200
+    recommendations = response.json()["recommendations"]
+    assert len(recommendations) == 2
+    assert {item["channel"] for item in recommendations} == {"Meta", "Google"}
+    evidence = {
+        (
+            item["channel"],
+            item.get("roi"),
+            item.get("spend"),
+            item.get("conversions"),
+        )
+        for item in recommendations
+    }
+    assert len(evidence) == 2
+    assert all(item.get("spend") is not None for item in recommendations)
+    assert all(item.get("conversions") is not None for item in recommendations)
 
 
 def test_recommendation_status_endpoints_persist_and_load_all_review_states(monkeypatch):
@@ -250,7 +321,7 @@ def test_ai_unavailable_returns_friendly_error(monkeypatch):
     assert response.json()["error"] == "AI is unavailable, please try again."
 
 
-def test_llm_generates_recommendations_and_server_attaches_source_metrics(monkeypatch):
+def test_llm_duplicate_recommendations_are_deduplicated_and_source_metrics_attached(monkeypatch):
     generated_prompt = {}
 
     class FakeInteractions:
@@ -308,7 +379,65 @@ def test_llm_generates_recommendations_and_server_attaches_source_metrics(monkey
     assert generated[0]["priority"] == "High"
     assert generated[0]["spend"] == 100
     assert generated[0]["roi"] == 200
-    assert generated[1]["spend"] == 100
+    assert len(generated) == 1
+    assert "Generate 1 DISTINCT recommendations" in generated_prompt["input"]
+    assert "NEVER reuse the same ROI, spend, and conversions" in generated_prompt["input"]
+
+
+def test_llm_campaign_recommendation_uses_campaign_level_source_metrics(monkeypatch):
+    recorded_prompt = {}
+
+    class FakeInteractions:
+        def create(self, *, model, input, response_format):
+            recorded_prompt["input"] = input
+            return SimpleNamespace(
+                output_text=json.dumps(
+                    {
+                        "recommendations": [
+                            {
+                                "title": "Review Brand Search",
+                                "description": "Review the campaign allocation.",
+                                "priority": "Medium",
+                                "channel": "Meta",
+                                "campaign": "Brand Search",
+                                "impact": "Medium",
+                                "effort": "Low",
+                                "action": "Review the campaign allocation.",
+                                "reason": "Brand Search generated four conversions.",
+                            }
+                        ]
+                    }
+                )
+            )
+
+    class FakeClient:
+        interactions = FakeInteractions()
+
+    monkeypatch.setattr(recommender, "_get_client", lambda: FakeClient())
+    generated = recommender.generate_recommendations(
+        {
+            "channel_breakdown": [
+                {"channel": "Meta", "spend": 1000, "revenue": 2000, "conversions": 80}
+            ],
+            "campaign_breakdown": [
+                {
+                    "campaign": "Brand Search",
+                    "campaign_id": "campaign-1",
+                    "channel": "Meta",
+                    "spend": 30,
+                    "revenue": 100,
+                    "conversions": 4,
+                }
+            ],
+        },
+    )
+
+    assert "campaign_breakdown" in recorded_prompt["input"]
+    assert len(generated) == 1
+    assert generated[0]["campaign_id"] == "campaign-1"
+    assert generated[0]["spend"] == 30
+    assert generated[0]["conversions"] == 4
+    assert generated[0]["roi"] == pytest.approx((100 - 30) / 30 * 100)
 
 
 def test_llm_invalid_json_is_rejected(monkeypatch):

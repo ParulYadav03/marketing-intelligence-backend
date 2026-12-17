@@ -118,29 +118,63 @@ def calculate_insights(df: pd.DataFrame) -> dict:
     daily_trend.sort(key=lambda x: x["date"])
 
     # Top campaigns (top 5 by revenue)
+    campaign_group_columns = ["campaign"]
+    if "campaign_id" in data.columns:
+        campaign_group_columns.append("campaign_id")
     campaign_agg = (
-        data.groupby("campaign", dropna=False)
+        data.groupby(campaign_group_columns, dropna=False)
         .agg(
             spend=("spend", "sum"),
             revenue=("revenue", "sum"),
+            conversions=("conversions", "sum"),
             channel=("channel", lambda s: s.mode().iloc[0] if not s.mode().empty else str(s.iloc[0])),
         )
         .reset_index()
     )
+    campaign_detail_columns = ["campaign", "channel"]
+    if "campaign_id" in data.columns:
+        campaign_detail_columns.insert(1, "campaign_id")
+    campaign_details = (
+        data.groupby(campaign_detail_columns, dropna=False)
+        .agg(
+            spend=("spend", "sum"),
+            revenue=("revenue", "sum"),
+            conversions=("conversions", "sum"),
+        )
+        .reset_index()
+    )
+    campaign_breakdown = []
+    for _, row in campaign_details.iterrows():
+        spend = float(row["spend"])
+        revenue = float(row["revenue"])
+        campaign = {
+            "campaign": str(row["campaign"]),
+            "channel": str(row["channel"]),
+            "spend": _round2(spend),
+            "revenue": _round2(revenue),
+            "conversions": _round2(float(row["conversions"])),
+            "roi": _round2(_safe_div((revenue - spend), spend) * 100),
+        }
+        if "campaign_id" in row.index:
+            campaign["campaign_id"] = str(row["campaign_id"])
+        campaign_breakdown.append(campaign)
+
     campaign_agg = campaign_agg.sort_values("revenue", ascending=False).head(5)
     top_campaigns = []
     for _, row in campaign_agg.iterrows():
         spend = float(row["spend"])
         revenue = float(row["revenue"])
-        top_campaigns.append(
-            {
-                "campaign": str(row["campaign"]),
-                "channel": str(row["channel"]),
-                "spend": _round2(spend),
-                "revenue": _round2(revenue),
-                "roi": _round2(_safe_div((revenue - spend), spend) * 100),
-            }
-        )
+        campaign = {
+            "campaign": str(row["campaign"]),
+            "channel": str(row["channel"]),
+            "spend": _round2(spend),
+            "revenue": _round2(revenue),
+            "conversions": _round2(float(row["conversions"])),
+            "roi": _round2(_safe_div((revenue - spend), spend) * 100),
+        }
+        if "campaign_id" in row.index:
+            campaign["campaign_id"] = str(row["campaign_id"])
+        top_campaigns.append(campaign)
 
     # Insights text (3 simple strings) - rule-based defaults
     insights_text = []
@@ -171,5 +205,6 @@ def calculate_insights(df: pd.DataFrame) -> dict:
         "channel_breakdown": channel_breakdown,
         "daily_trend": daily_trend,
         "top_campaigns": top_campaigns,
+        "campaign_breakdown": campaign_breakdown,
         "insights_text": insights_text,
     }
